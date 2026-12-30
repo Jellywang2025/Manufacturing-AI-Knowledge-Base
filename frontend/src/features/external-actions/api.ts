@@ -22,6 +22,7 @@ export const eventStatus: Record<string, string> = {
   submitted: '提交动作', approved: '批准入队', rejected: '驳回动作', stopped: '转人工拍板',
   dispatching: '登记派发', receipt: '记录回执', interrupted: '派发中断',
   rechecking: '开始核查', reconciled: '完成核平', still_pending: '继续待核',
+  recovered: '已重新核算',
 };
 export const actionLabels: Record<string, string> = {
   bitable_write: '飞书多维表补录', kingdee_draft: '金蝶订单草稿', kingdee_notice: '金蝶协作通知',
@@ -32,19 +33,22 @@ export const actionLabels: Record<string, string> = {
 export type Mode = keyof typeof modes;
 export type Control = { version: number; mode: Mode; halted: boolean };
 export type Template = { kind: string; name: string; tier: 1 | 2; actions: string[]; fields: Record<string, string>; executable: boolean; preset?: Record<string, string> };
-export type Connector = { id: number; version: number; code: string; kind: string; name: string; enabled: boolean; verified: boolean; created_at: string };
+export type Connector = { id: number; version: number; code: string; kind: string; name: string; target_label?: string; enabled: boolean; verified: boolean; created_at: string };
 export type ConnectorDetail = Connector & { settings: Record<string, unknown> };
 export type Step = {
   id: number; status: keyof typeof stepStatus; action: string; connector_id: number; connector_version: number;
   external_no: string | null; receipt_no: string | null; error: string | null; owner_id: number | null; owner_name?: string | null;
 };
 export type Run = {
-  id: number; version: number; amount: string; mode: Mode; status: keyof typeof runStatus;
-  order_no: string; contract_no: string; proposal_id: number | null; stop_reason: string | null;
+  id: number; version: number; amount: string | null; mode: Mode; status: keyof typeof runStatus;
+  order_no: string; contract_no: string | null; proposal_id: number | null; stop_reason: string | null;
   created_at: string; steps: Step[];
+  evaluation?: { as_of?: string; message?: string; reason?: string; decision?: 'review' | 'eligible';
+    facts?: { contract_no: string; amount: string }; comparison?: { status: 'pending' | 'compared'; decision?: 'approved' | 'rejected' } };
 };
 export type Grant = {
   id: number; connector_id: number; action: string; max_amount: string; expires_at: string; status: 'active' | 'revoked' | 'expired';
+  connector_version: number; created_at: string; revoked_at?: string | null; actor_id: number;
 };
 export type Page<T> = { items: T[]; total: number; limit: number; offset: number };
 export type History<T> = {

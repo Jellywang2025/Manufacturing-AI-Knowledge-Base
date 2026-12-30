@@ -7,6 +7,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 
+from app.modules.external_actions.schemas import operation_name
 from app.modules.external_actions.transport import Outbound, Target, invoke
 
 VENDOR_KEY = "62c8ba3c-c45b-41ab-848a-0fb82ecfca19"
@@ -32,23 +33,59 @@ FIELD_MAP = {"order_no": "order", "amount": "amount"}
     ],
 )
 def test_ac01_adapter_uses_only_verified_collaboration_operations(
-    kind: str, action: str, business_path: str
+    kind: str,
+    action: str,
+    business_path: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("MAKB_EXTERNAL_EVIDENCE_ORIGINS", "https://fixture.invalid")
     checked = 0
     sent = 0
+    receipt_checks = 0
+    may_write = True
+    receipt_valid = True
 
     def fence() -> None:
         nonlocal checked
         checked += 1
 
     def handle(request: httpx.Request) -> httpx.Response:
-        nonlocal sent
+        nonlocal sent, receipt_checks
         path = request.url.path
         body = loads(request.content) if request.content else {}
         if path == "/makb/capabilities":
             assert request.url.host == "fixture.invalid"
             assert request.headers["Authorization"] == "Bearer synthetic-token"
-            return httpx.Response(200, json={"target_id": "sales", "collaboration_only": True})
+            assert request.url.params["kind"] == kind
+            assert request.url.params["operation"] in {
+                operation_name(action),
+                "dingtalk_card",
+                "dingtalk_todo",
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "identity": dict(request.url.params),
+                    "can_write": may_write,
+                    "can_read_receipt": True,
+                    "unique_external_key": True,
+                    "collaboration_only": True,
+                    "field_map": FIELD_MAP,
+                },
+            )
+        if path.endswith("/" + VENDOR_KEY) and request.method == "GET":
+            receipt_checks += 1
+            assert request.url.host == "fixture.invalid"
+            return httpx.Response(
+                200,
+                json={
+                    "identity": dict(request.url.params),
+                    "external_no": VENDOR_KEY if receipt_valid else "wrong",
+                    "status": "accepted",
+                    "receipt_no": "fixture-receipt",
+                    "fields": {"order": "SO-01", "amount": 300},
+                },
+            )
         if path.endswith("/tenant_access_token/internal"):
             assert body == {"app_id": "cli_test", "app_secret": "synthetic-secret"}
             return httpx.Response(200, json={"code": 0, "tenant_access_token": "fixture-token"})
@@ -112,9 +149,10 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
                 "app_id": app_id,
                 "account_id": account_id,
                 "target_id": target_id,
+                "evidence_url": "https://fixture.invalid",
                 "field_map": dict(FIELD_MAP),
             },
-            {"app_secret": "synthetic-secret"},
+            {"app_secret": "synthetic-secret", "evidence_token": "synthetic-token"},
         )
     else:
         target = Target(
@@ -129,10 +167,20 @@ def test_ac01_adapter_uses_only_verified_collaboration_operations(
     app = FastAPI()
     app.state.external_transport = httpx.MockTransport(handle)
     outgoing = Outbound(action, VENDOR_KEY, {"order_no": "SO-01", "amount": 300})
+    may_write = False
+    assert run(invoke(app, target, "verify")).status != "succeeded"
+    assert run(invoke(app, target, "send", outgoing, before_send=fence)).status != "succeeded"
+    assert sent == checked == 0
+    may_write = True
     assert run(invoke(app, target, "verify")).status == "succeeded"
     assert sent == 0
     receipt = run(invoke(app, target, "send", outgoing, before_send=fence))
     assert receipt.status == "succeeded" and sent == 1
+    readback = run(invoke(app, target, "check", outgoing))
+    assert readback.status == "succeeded" and readback.receipt == "fixture-receipt"
+    receipt_valid = False
+    assert run(invoke(app, target, "check", outgoing)).status != "succeeded"
+    assert receipt_checks == 2 and sent == 1
 
     def withdrawn() -> None:
         raise HTTPException(403, "合成撤权")

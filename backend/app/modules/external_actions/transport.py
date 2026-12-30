@@ -5,18 +5,22 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from json import dumps, loads
+from os import getenv
 from typing import Any
 
 import httpx
 from fastapi import FastAPI
 
 from app.modules.external_actions.schemas import (
+    TEMPLATES,
     BitableSettings,
     KingdeeSettings,
     MappingSettings,
     NoticeSettings,
     OfficeSettings,
+    VerifiedVendorSettings,
     gateway_url,
+    operation_name,
     settings_for,
 )
 from app.spec07_ports import JsonObject
@@ -115,6 +119,13 @@ class Gateway:
             self.base = gateway_url(self.form.base_url, allow_loopback=injected)
         else:
             self.base = ""
+        self.evidence_base = (
+            gateway_url(self.form.evidence_url, allow_loopback=injected)
+            if isinstance(self.form, VerifiedVendorSettings) and self.form.evidence_url
+            else self.base
+            if isinstance(self.form, NoticeSettings)
+            else ""
+        )
 
     async def request(self, method: str, url: str, **kwargs: Any) -> Any:
         try:
@@ -178,23 +189,34 @@ class Gateway:
             ).get("data")
         )
 
-    def bitable_receipt(self, form: BitableSettings, row: Any, action: Outbound) -> Result:
+    def bitable_receipt(
+        self,
+        form: BitableSettings,
+        row: Any,
+        action: Outbound,
+        *,
+        original_write: bool = False,
+    ) -> Result:
         record = json_object(row)
         fields = json_object(record.get("fields"))
         stamp = record.get("last_modified_time")
         origin = self.target.fingerprint
         if (
-            type(stamp) is not int
-            or not 0 < stamp < 2**63
-            or not origin
+            not origin
             or fields.get(form.fingerprint_field) != origin
             or fields.get(form.external_key_field) != action.key
             or not matches(fields, form, action.values)
         ):
             raise Unconfirmed()
+        receipt = identifier(record.get("record_id"))
+        if not original_write:
+            return Result("succeeded", receipt)
+        # 仅平台原始创建回执可用作回声证据。当前行只能证明执行结果。
+        if type(stamp) is not int or not 0 < stamp < 2**63:
+            return Result("succeeded", receipt)
         return Result(
             "succeeded",
-            identifier(record.get("record_id")),
+            receipt,
             modified_at=stamp,
             fields={key: value for key, value in fields.items() if key != form.fingerprint_field},
         )
@@ -426,24 +448,114 @@ class Gateway:
         # 通用 OpenAPI 和 Webhook 通过固定协作网关，配置不能拼装任意方法或财务操作。
         return f"{self.base}/makb/notifications/{form.target_id}"
 
-    async def notice_verify(self, form: NoticeSettings) -> None:
+    def proof_identity(
+        self, form: VerifiedVendorSettings | NoticeSettings, action: str
+    ) -> JsonObject:
+        details: JsonObject = {"kind": self.target.kind, "operation": operation_name(action)}
+        if isinstance(form, BitableSettings):
+            details.update(app_id=form.app_id, base_id=form.base_id, table_id=form.table_id)
+        elif isinstance(form, OfficeSettings):
+            details.update(app_id=form.app_id, account_id=form.account_id, target_id=form.target_id)
+        elif isinstance(form, NoticeSettings):
+            details.update(target_id=form.target_id)
+        return details
+
+    def proof_headers(self) -> dict[str, str]:
+        token = (
+            self.secret.get("evidence_token")
+            if isinstance(self.form, VerifiedVendorSettings)
+            else self.secret.get("token")
+        )
+        if not self.evidence_base or not token:
+            raise Unconfirmed()
+        if isinstance(self.form, VerifiedVendorSettings):
+            trusted = {
+                origin.strip() for origin in getenv("MAKB_EXTERNAL_EVIDENCE_ORIGINS", "").split(",")
+            }
+            if self.evidence_base not in trusted:
+                raise Unconfirmed()
+        return {"Authorization": "Bearer " + identifier(token)}
+
+    async def proof(
+        self,
+        form: VerifiedVendorSettings | NoticeSettings,
+        action: str,
+        *,
+        writing: bool,
+    ) -> None:
+        identity = self.proof_identity(form, action)
         capability = json_object(
             await self.request(
                 "GET",
-                self.base + "/makb/capabilities",
-                headers=self.notice_headers(),
+                self.evidence_base + "/makb/capabilities",
+                params=identity,
+                headers=self.proof_headers(),
             )
         )
+        needed = ["can_read_receipt"]
+        if writing:
+            needed += ["can_write", "unique_external_key", "collaboration_only"]
+        if capability.get("identity") != identity or any(
+            capability.get(key) is not True for key in needed
+        ):
+            raise Unconfirmed()
+        if writing and capability.get("field_map") != form.field_map:
+            raise Unconfirmed()
         if (
-            capability.get("target_id") != form.target_id
-            or capability.get("collaboration_only") is not True
+            writing
+            and isinstance(form, BitableSettings)
+            and (
+                capability.get("external_key_field") != form.external_key_field
+                or capability.get("fingerprint_field") != form.fingerprint_field
+                or capability.get("immutable_write_snapshot") is not True
+            )
         ):
             raise Unconfirmed()
 
+    async def verified_receipt(
+        self,
+        form: OfficeSettings | NoticeSettings,
+        action: Outbound,
+        before_check: Callable[[], Awaitable[None]],
+    ) -> Result:
+        await self.proof(form, action.action, writing=False)
+        identity = self.proof_identity(form, action.action)
+        endpoint = (
+            self.notice_url(form)
+            if isinstance(form, NoticeSettings)
+            else self.evidence_base + "/makb/receipts"
+        )
+        await before_check()
+        data = json_object(
+            await self.request(
+                "GET",
+                endpoint + "/" + action.key,
+                params=identity,
+                headers=self.proof_headers(),
+            )
+        )
+        if data.get("identity") != identity or data.get("external_no") != action.key:
+            raise Unconfirmed()
+        if data.get("status") == "absent" and data.get("absence_final") is True:
+            return Result("empty", error="目标已确认此键未产生回执")
+        if data.get("status") == "accepted" and matches(
+            json_object(data.get("fields")), form, action.values
+        ):
+            return Result("succeeded", identifier(data.get("receipt_no")))
+        raise Unconfirmed()
+
     async def verify(self) -> None:
+        if isinstance(self.form, (VerifiedVendorSettings, NoticeSettings)):
+            actions = TEMPLATES[self.target.kind].actions
+            checked: set[str] = set()
+            for action in actions:
+                name = operation_name(action)
+                if name not in checked:
+                    await self.proof(self.form, action, writing=True)
+                    checked.add(name)
         if isinstance(self.form, BitableSettings):
             data = await self.bitable_search(self.form, await self.feishu_token(self.form.app_id))
-            if not isinstance(data.get("items", []), list) or not self.target.fingerprint:
+            if not isinstance(data.get("items"), list) or not self.target.fingerprint:
                 raise Unconfirmed()
         elif isinstance(self.form, KingdeeSettings):
             await self.kingdee_verify(self.form)
@@ -453,13 +565,15 @@ class Gateway:
             ):
                 raise Unconfirmed()
             await self.office_verify(self.form, await self.office_token(self.form))
-        elif isinstance(self.form, NoticeSettings):
-            await self.notice_verify(self.form)
-        else:
+        elif not isinstance(self.form, NoticeSettings):
             raise Unconfirmed()
 
     async def send(self, action: Outbound, before_send: Callable[[], Awaitable[None]]) -> Result:
         form = self.form
+        if action.action not in TEMPLATES[self.target.kind].actions:
+            raise Unconfirmed()
+        if isinstance(form, (VerifiedVendorSettings, NoticeSettings)):
+            await self.proof(form, action.action, writing=True)
         if isinstance(form, BitableSettings) and action.action == "bitable_write":
             headers = await self.feishu_token(form.app_id)
             fields = mapped(form, action.values) | {
@@ -477,7 +591,10 @@ class Gateway:
                 )
             )
             return self.bitable_receipt(
-                form, json_object(payload.get("data")).get("record"), action
+                form,
+                json_object(payload.get("data")).get("record"),
+                action,
+                original_write=True,
             )
         if isinstance(form, KingdeeSettings) and action.action == "kingdee_draft":
             await self.kingdee_verify(form)
@@ -509,7 +626,6 @@ class Gateway:
             await before_send()
             return await self.office_send(form, action, headers, recipient)
         if isinstance(form, NoticeSettings):
-            await self.notice_verify(form)
             await before_send()
             data = json_object(
                 await self.request(
@@ -518,7 +634,7 @@ class Gateway:
                     headers=self.notice_headers() | {"Idempotency-Key": action.key},
                     json={
                         "external_no": action.key,
-                        "action": action.action,
+                        "action": operation_name(action.action),
                         "fields": mapped(form, action.values),
                     },
                 )
@@ -527,37 +643,26 @@ class Gateway:
                 return Result("succeeded", identifier(data.get("receipt_no")))
         raise Unconfirmed()
 
-    async def check(self, action: Outbound) -> Result:
+    async def check(self, action: Outbound, before_check: Callable[[], Awaitable[None]]) -> Result:
         form = self.form
+        if action.action not in TEMPLATES[self.target.kind].actions:
+            raise Unconfirmed()
         if isinstance(form, KingdeeSettings) and action.action == "kingdee_draft":
             await self.kingdee_verify(form)
+            await before_check()
             return await self.kingdee_check(form, action)
         if isinstance(form, BitableSettings) and action.action == "bitable_write":
-            data = await self.bitable_search(form, await self.feishu_token(form.app_id), action.key)
+            headers = await self.feishu_token(form.app_id)
+            await before_check()
+            data = await self.bitable_search(form, headers, action.key)
             rows = data.get("items")
             if isinstance(rows, list) and data.get("has_more") is False:
                 if not rows:
                     return Result("empty", error="目标尚未查到该外部单号")
                 if len(rows) == 1:
                     return self.bitable_receipt(form, rows[0], action)
-        if isinstance(form, NoticeSettings):
-            data = json_object(
-                await self.request(
-                    "GET",
-                    self.notice_url(form) + "/" + action.key,
-                    headers=self.notice_headers(),
-                )
-            )
-            if (
-                data.get("external_no") == action.key
-                and data.get("status") == "accepted"
-                and matches(
-                    json_object(data.get("fields")),
-                    form,
-                    action.values,
-                )
-            ):
-                return Result("succeeded", identifier(data.get("receipt_no")))
+        if isinstance(form, (OfficeSettings, NoticeSettings)):
+            return await self.verified_receipt(form, action, before_check)
         raise Unconfirmed()
 
 
@@ -568,6 +673,7 @@ async def invoke(
     action: Outbound | None = None,
     *,
     before_send: Callable[[], None] | None = None,
+    before_check: Callable[[], None] | None = None,
 ) -> Result:
     transport: httpx.AsyncBaseTransport | None = getattr(app.state, "external_transport", None)
     try:
@@ -586,13 +692,20 @@ async def invoke(
                 return Result("succeeded")
             if action is None:
                 raise ValueError("调用缺少业务动作")
-            if operation == "send" and before_send is not None:
+            if operation == "send":
+                if before_send is None:
+                    raise ValueError("发送必须登记本地派发许可")
 
                 async def approved() -> None:
                     await to_thread(before_send)
 
                 return await gateway.send(action, approved)
-            return await gateway.check(action)
+
+            async def checked() -> None:
+                if before_check is not None:
+                    await to_thread(before_check)
+
+            return await gateway.check(action, checked)
     except Unavailable:
         if operation == "send":
             return Result("failed", error="目标连接未建立，可按单补办")

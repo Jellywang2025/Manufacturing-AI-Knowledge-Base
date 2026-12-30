@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AwareDatetime
@@ -25,17 +25,43 @@ from app.modules.external_actions.access import (
     actor,
     denied,
 )
-from app.modules.external_actions.connector_service import cipher, target_identity, version_is
+from app.modules.external_actions.connector_service import (
+    cipher,
+    target_for,
+    target_identity,
+    version_is,
+)
 from app.modules.external_actions.connectors import Limit, Offset, Search
-from app.modules.external_actions.models import ControlHistory, Grant, Run, RunEvent, Step
-from app.modules.external_actions.orders import action_scope, require_order
+from app.modules.external_actions.evaluation import (
+    evaluation_view,
+    replay_snapshot,
+    shadow_snapshot,
+)
+from app.modules.external_actions.models import (
+    Connector,
+    ControlHistory,
+    Grant,
+    Run,
+    RunEvent,
+    Step,
+)
+from app.modules.external_actions.orders import action_scope, find_order, require_order
 from app.modules.external_actions.policy import (
     connectors_for,
     grant_covers,
-    step_target,
+    lock_grants,
     valid_connector,
 )
-from app.modules.external_actions.schemas import ControlInput, GrantInput, RunInput, RunStatus
+from app.modules.external_actions.schemas import (
+    TEMPLATES,
+    ControlInput,
+    GrantInput,
+    RecoverInput,
+    RunInput,
+    RunStatus,
+    operation_aliases,
+    operation_name,
+)
 from app.modules.external_actions.state import (
     control,
     control_view,
@@ -45,6 +71,7 @@ from app.modules.external_actions.state import (
     protect,
     queue_run,
     record,
+    run_row,
     run_steps,
     run_view,
 )
@@ -153,7 +180,7 @@ def control_history_detail(history_id: Id, db: Database, context: Reader) -> Jso
     return control_history_view(row)
 
 
-def grant_view(grant: Grant) -> JsonObject:
+def grant_view(grant: Grant, now: datetime | None = None) -> JsonObject:
     return {
         "id": grant.id,
         "connector_id": grant.connector_id,
@@ -166,27 +193,80 @@ def grant_view(grant: Grant) -> JsonObject:
         "status": "revoked"
         if grant.revoked_at
         else "expired"
-        if as_utc(grant.expires_at) <= utc_now()
+        if as_utc(grant.expires_at) <= (now or utc_now())
         else "active",
         "created_at": as_utc(grant.created_at).isoformat(),
     }
 
 
 @router.get("/grants")
-def grants(db: Database, context: Approver, limit: Limit = 20, offset: Offset = 0):
-    if context.is_fde_admin:
-        raise HTTPException(403, "额度授权由企业负责人管理")
-    query = select(Grant).where(Grant.workspace_id == context.selected_workspace())
-    if not context.allows(BREAKER):
-        query = query.where(Grant.actor_id == context.user_id)
+def grants(
+    db: Database,
+    context: Approver,
+    limit: Limit = 20,
+    offset: Offset = 0,
+    q: Search = None,
+    status: Literal["active", "expired", "revoked"] | None = None,
+    date_from: From = None,
+    date_to: To = None,
+    expires_from: AwareDatetime | None = None,
+    expires_to: AwareDatetime | None = None,
+):
+    query = grant_scope(db, context)
+    now = utc_now()
+    if status == "revoked":
+        query = query.where(Grant.revoked_at.is_not(None))
+    elif status in {"expired", "active"}:
+        expiry = Grant.expires_at <= now if status == "expired" else Grant.expires_at > now
+        query = query.where(Grant.revoked_at.is_(None), expiry)
+    for column, start, end in (
+        (Grant.created_at, date_from, date_to),
+        (Grant.expires_at, expires_from, expires_to),
+    ):
+        if start and end and start > end:
+            raise HTTPException(422, "开始时间不能晚于截止时间")
+        if start:
+            query = query.where(column >= start)
+        if end:
+            query = query.where(column <= end)
+    if q:
+        if "\x00" in q:
+            raise HTTPException(422, "搜索条件无效")
+        query = query.join(Connector, Connector.id == Grant.connector_id).where(
+            Connector.name.icontains(q, autoescape=True)
+            | Connector.code.icontains(q, autoescape=True),
+        )
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     rows = db.scalars(query.order_by(Grant.id.desc()).limit(limit).offset(offset))
     return {
-        "items": [grant_view(row) for row in rows],
+        "items": [grant_view(row, now) for row in rows],
         "total": total,
         "limit": limit,
         "offset": offset,
     }
+
+
+def grant_scope(db: Session, context: PermissionContext):
+    actual = WebAuthority.capture(context).recheck(db)
+    if actual.is_fde_admin or not actual.allows(APPROVE):
+        raise HTTPException(403, "额度授权由企业负责人管理")
+    query = select(Grant).where(
+        Grant.workspace_id == actual.selected_workspace(),
+        current_web_operation_condition(actual, APPROVE),
+    )
+    if not actual.allows(BREAKER):
+        query = query.where(Grant.actor_id == actual.user_id)
+    return query
+
+
+@router.get("/grants/{grant_id}")
+def grant_detail(grant_id: Id, db: Database, context: Approver) -> JsonObject:
+    row = db.scalar(grant_scope(db, context).where(Grant.id == grant_id))
+    if row is None:
+        raise HTTPException(404, "找不到可查阅的额度授权")
+    response = grant_view(row)
+    response["revoked_at"] = as_utc(row.revoked_at).isoformat() if row.revoked_at else None
+    return response
 
 
 @router.post("/grants", status_code=201)
@@ -194,9 +274,14 @@ def grant(form: GrantInput, request: Request, db: Database, context: Approver) -
     try:
         workspace = context.selected_workspace()
         items = connectors_for(db, workspace, [form])
-        actual = actor(db, context, APPROVE)
-        if not valid_connector(items.get(form.connector_id), form.connector_version, form.action):
+        connector = items.get(form.connector_id)
+        if connector is None or not valid_connector(connector, form.connector_version, form.action):
             raise HTTPException(409, "连接器尚未通过当前版本核验")
+        try:
+            target_for(db, cipher(request), connector, established=True)
+        except ValueError:
+            raise HTTPException(409, "连接器或数据源待重新核验") from None
+        actual = actor(db, context, APPROVE)
         if form.expires_at <= utc_now():
             raise HTTPException(422, "授权截止时间必须晚于当前时间")
         row = Grant(
@@ -255,10 +340,21 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
             raise HTTPException(403, "外部动作须由企业账号提交")
         workspace = context.selected_workspace()
         current = control(db, workspace, lock=True)
+        if form.control_version is not None:
+            version_is(current.version, form.control_version)
+        if form.as_of is not None and (current.mode != "replay" or form.as_of > utc_now()):
+            raise HTTPException(422, "回放截止时间必须位于过去，且只用于历史回放")
+        history = find_order(db, context, form.order_no, as_of=form.as_of) if form.as_of else None
+        source = history or require_order(db, context, form.order_no)
         connectors = connectors_for(db, workspace, form.steps)
-        actual = actor(db, context, SUBMIT)
-        source = require_order(db, actual, form.order_no)
-        if any(
+        if current.mode == "replay":
+            if any(
+                (row := connectors.get(step.connector_id)) is None
+                or step.action not in TEMPLATES[row.kind].actions
+                for step in form.steps
+            ):
+                raise HTTPException(409, "找不到历史动作所引用的连接器")
+        elif any(
             not valid_connector(
                 connectors.get(step.connector_id), step.connector_version, step.action
             )
@@ -266,26 +362,57 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
         ):
             raise HTTPException(409, "连接器未通过当前版本核验，或不支持所选动作")
         step_keys = [
-            stamp([source.number, target_identity(connectors[step.connector_id]), step.action])
+            stamp(
+                [
+                    source.number,
+                    target_identity(connectors[step.connector_id]),
+                    operation_name(step.action),
+                ]
+            )
             for step in form.steps
         ]
         if len(set(step_keys)) != len(step_keys):
             raise HTTPException(409, "同一业务原单的同目标动作不能重复登记")
-        run, steps = initialize(db, cipher(request), actual, current, source, form, step_keys)
         if current.mode == "controlled":
-            if current.halted:
-                reason = "工作空间已熔断，未派发的动作须人工拍板"
-            else:
-                reason = None
-                for step in steps:
-                    try:
-                        step_target(db, cipher(request), run, step)
-                    except HTTPException:
-                        reason = "连接器目标已变更，须人工拍板"
-                        break
-                    if not grant_covers(db, cipher(request), run, source, step):
-                        reason = "动作超出可自动放行的额度、有效期或原单范围"
-                        break
+            aliases = {
+                stamp([source.number, target_identity(connectors[step.connector_id]), name])
+                for step in form.steps
+                for name in operation_aliases(step.action)
+            }
+            if db.scalar(
+                select(Step.id)
+                .where(Step.workspace_id == workspace, Step.business_key.in_(aliases))
+                .limit(1)
+            ):
+                raise HTTPException(409, "外部动作的请求键或业务意图已登记")
+        secret = cipher(request)
+        reason = "工作空间已熔断，未派发的动作须人工拍板" if current.halted else None
+        candidates: list[list[Grant]] = []
+        if current.mode != "replay" and reason is None:
+            for step in sorted(form.steps, key=lambda item: (item.connector_id, item.action)):
+                try:
+                    target_for(db, secret, connectors[step.connector_id], established=True)
+                except (HTTPException, ValueError):
+                    reason = "连接器目标已变更，须人工拍板"
+                    break
+                candidates.append(lock_grants(db, workspace, source.amount, step))
+        # 唯一键并发等待也必须早于最终身份锁。
+        run, steps = initialize(db, secret, context, current, source, form, step_keys)
+        actual = actor(db, context, SUBMIT)
+        live = (
+            find_order(db, actual, form.order_no, as_of=form.as_of, lock=False)
+            if history
+            else require_order(db, actual, form.order_no, lock=False)
+        )
+        if live is None or live.version != source.version:
+            raise HTTPException(409, "订单已变化，请重新核算")
+        if (
+            current.mode != "replay"
+            and reason is None
+            and not all(grant_covers(db, secret, source, group) for group in candidates)
+        ):
+            reason = "动作超出可自动放行的额度、有效期或原单范围"
+        if current.mode == "controlled":
             if reason is None:
                 queue_run(db, run)
             else:
@@ -297,8 +424,15 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
                     reason,
                     recheck=lambda session: actor(session, context, SUBMIT),
                 )
-        record(db, run, steps, "submitted", actual.user_id)
         result = run_view(run, steps)
+        evaluation = None
+        if current.mode == "replay":
+            evaluation = replay_snapshot(db, workspace, form.as_of, history, form.steps)
+        elif current.mode == "shadow":
+            evaluation = shadow_snapshot(source, step_keys, reason, utc_now())
+        if evaluation is not None:
+            result["evaluation"] = evaluation
+        record(db, run, steps, "submitted", actual.user_id, evaluation=evaluation)
         db.commit()
         return result
     except IntegrityError:
@@ -307,6 +441,100 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
     except HTTPException:
         denied(request, db, context)
         raise
+
+
+def recoverable_steps(run: Run, steps: list[Step]) -> list[Step]:
+    outstanding = [step for step in steps if step.status != "succeeded"]
+    if run.status not in {"stop", "compensation"} or run.task_id is not None:
+        return []
+    if any(
+        step.status not in {"pending", "failed"}
+        or step.dispatch_until is not None
+        or step.receipt_no is not None
+        for step in outstanding
+    ):
+        return []
+    return outstanding
+
+
+@router.post("/runs/{run_id}/recover", status_code=202)
+def recover(
+    run_id: Id,
+    form: RecoverInput,
+    request: Request,
+    db: Database,
+    context: Submitter,
+) -> JsonObject:
+    """使用当前事实和身份重开拍板，只刷新已知未发步骤。"""
+    try:
+        workspace = context.selected_workspace()
+        run = run_row(db, workspace, run_id, lock=True)
+        version_is(run.version, form.version)
+        current = control(db, workspace, lock=True)
+        if current.mode != "controlled":
+            raise HTTPException(409, "仅受控档接受外部动作重算")
+        steps = run_steps(db, run)
+        outstanding = recoverable_steps(run, steps)
+        if not outstanding or len(form.steps) != len(outstanding):
+            raise HTTPException(409, "只能重算全部已确认尚未发出的步骤")
+        source = require_order(db, context, run.order_no)
+        connectors = connectors_for(db, workspace, form.steps)
+        secret = cipher(request)
+        for step, chosen in zip(outstanding, form.steps, strict=True):
+            connector = connectors.get(chosen.connector_id)
+            if connector is None or not valid_connector(
+                connector, chosen.connector_version, chosen.action
+            ):
+                raise HTTPException(409, "请选择目标的已核验连接器版本")
+            keys = {
+                stamp([run.order_no, target_identity(connector), name])
+                for name in operation_aliases(chosen.action)
+            }
+            if step.business_key not in keys or operation_name(step.action) != operation_name(
+                chosen.action
+            ):
+                raise HTTPException(409, "重算必须保留原单、实际目标和业务操作")
+            target_for(db, secret, connector, established=True)
+        actual = actor(db, context, SUBMIT)
+        if require_order(db, actual, run.order_no, lock=False).version != source.version:
+            raise HTTPException(409, "订单已变化，请重新核算")
+        for step, chosen in zip(outstanding, form.steps, strict=True):
+            step.connector_id = chosen.connector_id
+            step.connector_version = chosen.connector_version
+            step.action = chosen.action
+            step.status = "pending"
+            step.error = step.owner_id = step.owner_name = step.target_snapshot = None
+            step.datasource_id = step.datasource_version = step.fingerprint = None
+        run.source_batch, run.source_position = source.batch, source.position
+        run.source_owner, run.source_department = source.owner, source.department
+        run.source_version, run.amount, run.contract_no = (
+            source.version,
+            source.amount,
+            source.contract,
+        )
+        assert actual.user_id is not None
+        run.authority, run.operator_id = protect(secret, actual), actual.user_id
+        run.version += 1
+        run.control_version = current.version
+        stops = request.app.state.stops
+        stops.retire(db, workspace, "external", str(run.id))
+        open_stop(
+            db,
+            stops,
+            run,
+            steps,
+            "已按当前事实和连接器版本重算，待重新拍板",
+            recheck=lambda session: actor(session, context, SUBMIT),
+        )
+        record(db, run, steps, "recovered", actual.user_id)
+        response = run_view(run, steps)
+        db.commit()
+        return response
+    except (HTTPException, ValueError) as error:
+        denied(request, db, context, run_id)
+        if isinstance(error, HTTPException):
+            raise
+        raise HTTPException(409, "连接器或数据源待重新核验") from None
 
 
 def list_runs(
@@ -419,7 +647,11 @@ def detail(db: Session, context: PermissionContext, run_id: int) -> Run:
 @router.get("/runs/{run_id}")
 def read_run(run_id: Id, db: Database, context: Reader) -> JsonObject:
     row = detail(db, context, run_id)
-    return run_view(row, run_steps(db, row))
+    result = run_view(row, run_steps(db, row))
+    if row.mode != "controlled":
+        current = WebAuthority.capture(context).recheck(db)
+        result["evaluation"] = evaluation_view(db, current, row)
+    return result
 
 
 def event_view(row: RunEvent) -> JsonObject:

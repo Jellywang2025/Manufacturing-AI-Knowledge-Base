@@ -18,11 +18,10 @@ from tests.test_spec07_actions_protected_http import (
     Case,
     accepted,
     case,
-    configured,
     control,
     target,
 )
-from tests.test_spec07_actions_slice import install_when_isolated
+from tests.test_spec07_actions_slice import configured, install_when_isolated
 from tests.test_system_contract import API
 
 __all__ = ["case", "install_when_isolated", "target"]

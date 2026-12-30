@@ -126,7 +126,11 @@ class MappingSettings(Input):
         return self
 
 
-class BitableSettings(MappingSettings):
+class VerifiedVendorSettings(MappingSettings):
+    evidence_url: TargetUrl | None = None
+
+
+class BitableSettings(VerifiedVendorSettings):
     app_id: Identifier
     base_id: Identifier
     table_id: Identifier
@@ -167,7 +171,7 @@ class NoticeSettings(MappingSettings):
     target_id: Identifier
 
 
-class OfficeSettings(MappingSettings):
+class OfficeSettings(VerifiedVendorSettings):
     app_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")]
     target_id: Identifier
     # 企微企业、飞书定义或钉钉组织标识。
@@ -243,12 +247,32 @@ def configuration(kind: str, settings: JsonObject, credentials: dict[str, str]) 
         if kind in {"openapi", "webhook", "kingdee_notice"}
         else {"app_secret"}
     )
-    if set(credentials) != expected:
-        raise ValueError("凭据项与目标模板不匹配")
     try:
-        return settings_for(kind, settings)
+        form = settings_for(kind, settings)
     except ValidationError:
         raise ValueError("目标设置或字段映射不符合模板") from None
+    if isinstance(form, VerifiedVendorSettings) and form.evidence_url:
+        expected.add("evidence_token")
+    if set(credentials) != expected:
+        raise ValueError("凭据项与目标模板不匹配")
+    return form
+
+
+def operation_name(action: str) -> str:
+    if action in {"wecom_todo", "wecom_card"}:
+        return "wecom_taskcard"
+    if action in {"openapi_notify", "webhook_notify", "kingdee_notice"}:
+        return "gateway_notify"
+    return action
+
+
+def operation_aliases(action: str) -> tuple[str, ...]:
+    canonical = operation_name(action)
+    if canonical == "wecom_taskcard":
+        return canonical, "wecom_todo", "wecom_card"
+    if canonical == "gateway_notify":
+        return canonical, "openapi_notify", "webhook_notify", "kingdee_notice"
+    return (canonical,)
 
 
 class ControlInput(Versioned):
@@ -266,6 +290,8 @@ class RunInput(Input):
     order_no: Label
     idempotency_key: Label
     steps: list[StepInput] = Field(min_length=1, max_length=8)
+    as_of: AwareDatetime | None = None
+    control_version: Id | None = None
 
     @model_validator(mode="after")
     def distinct_steps(self) -> Self:
@@ -286,3 +312,7 @@ class GrantInput(StepInput):
 
 class ReconcileInput(Versioned):
     action: Literal["check", "retry"]
+
+
+class RecoverInput(Versioned):
+    steps: list[StepInput] = Field(min_length=1, max_length=8)

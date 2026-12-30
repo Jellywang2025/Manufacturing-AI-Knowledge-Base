@@ -1,21 +1,27 @@
 """工作台权限、原会话重检与负责核平的财务岗位。"""
 
+from collections.abc import Callable
 from logging import getLogger
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from sqlalchemy import case, false, func, or_, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import (
     PermissionContext,
     active_department_condition,
     active_user_condition,
+    get_permission_context,
+    get_web_context,
     require_fde_admin,
+    require_fresh_web_authority,
     require_web_permission,
 )
-from app.decision_ports import fresh_actor
+from app.infra.db import db_session
+from app.infra.worker_queue import limit_lock_wait, lock_timed_out
 from app.modules.system.audit import audit
 from app.modules.system.models import (
     DataScope,
@@ -26,7 +32,7 @@ from app.modules.system.models import (
     User,
     UserRole,
 )
-from app.web_authority import WebAuthority
+from app.web_authority import Bearer, WebAuthority
 
 READ = "external:read"
 APPROVE = "external:approve"
@@ -46,14 +52,40 @@ Reconciler = Annotated[PermissionContext, Depends(require_web_permission(RECONCI
 def actor(
     db: Session, context: PermissionContext, permission: str | None = None
 ) -> PermissionContext:
-    if permission is not None:
-        fresh_actor(db, context, permission, enterprise_only=True)
+    require_fresh_web_authority(db, context, permission)
     current = WebAuthority.capture(context).recheck(db, lock_binding=True)
     if permission is None and not current.is_fde_admin:
         raise HTTPException(403, "连接器管理需要实施权限")
     if permission is not None and (current.is_fde_admin or not current.allows(permission)):
         raise HTTPException(403, "当前账号无权执行此操作")
     return current
+
+
+async def threaded_db[T](request: Request, work: Callable[[Session], T]) -> T:
+    """每个本地阶段独占短会话，数据库操作离开 HTTP 事件循环。"""
+    async with db_session(request) as db:
+        return await run_in_threadpool(work, db)
+
+
+def short_fence(app: FastAPI, check: Callable[[Session], None]) -> None:
+    """HTTP 前的最后一次重检须能结束锁等待，不让授权线程拖过外部预算。"""
+    try:
+        with app.state.session_factory.begin() as db:
+            limit_lock_wait(db)
+            check(db)
+    except OperationalError as error:
+        if not lock_timed_out(error):
+            raise
+        raise HTTPException(409, "业务记录暂被占用，当前请求未向目标发出") from None
+
+
+async def async_web(request: Request, credentials: Bearer) -> PermissionContext:
+    return await threaded_db(
+        request, lambda db: get_web_context(get_permission_context(request, db, credentials))
+    )
+
+
+AsyncWeb = Annotated[PermissionContext, Depends(async_web)]
 
 
 def denied(

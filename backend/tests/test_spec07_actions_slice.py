@@ -28,16 +28,16 @@ from tests.test_spec07_actions_protected_http import (
     accepted,
     case,
     compensate,
-    configured,
     connector,
     control,
     grants,
     simultaneous,
+    step,
     target,
     verify,
     verify_path,
 )
-from tests.test_system_contract import assert_status
+from tests.test_system_contract import API, JsonObject, assert_status
 
 # 复用独立测试官的实际回环目标与华兴 API 准备。保护文件保持原样。
 __all__ = ["case", "target"]
@@ -51,6 +51,7 @@ ROLE_PERMISSIONS = {
 
 @pytest.fixture(autouse=True)
 def install_when_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MAKB_EXTERNAL_EVIDENCE_ORIGINS", "https://evidence.invalid")
     original: Callable[..., FastAPI] = main.create_app
 
     def create(*args, **kwargs) -> FastAPI:
@@ -73,6 +74,91 @@ def install_when_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
         return app
 
     monkeypatch.setattr(main, "create_app", create)
+
+
+def configured(case: Case) -> tuple[int, list[JsonObject]]:
+    """开发夹具显式提供独立写权限证据，保护契约的只读响应保持原样。"""
+    source = accepted(
+        case.client.post(
+            f"{API}/ingestion/datasources",
+            headers=case.fde,
+            json={
+                "db_type": "feishu_bitable",
+                "name": "同案飞书增量",
+                "source_system": "合成飞书",
+                "connection_uri": "feishu://cli_red60/base_red60/tbl_red60",
+                "password": "synthetic-feishu-secret",
+                "connector_config": {
+                    "modified_field": "更新时间",
+                    "fingerprint_field": "origin",
+                    "source_fingerprint": "local-a",
+                },
+            },
+        ),
+        201,
+    )
+    source_id = int(source["datasource_id"])
+    previous = case.app.state.external_transport
+
+    class Evidence(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.host != "evidence.invalid":
+                return await previous.handle_async_request(request)
+            assert request.method == "GET" and request.url.path == "/makb/capabilities"
+            assert request.headers["Authorization"] == "Bearer synthetic-evidence"
+            assert dict(request.url.params) == {
+                "kind": "feishu_bitable",
+                "operation": "bitable_write",
+                "app_id": "cli_red60",
+                "base_id": "base_red60",
+                "table_id": "tbl_red60",
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "identity": dict(request.url.params),
+                    "can_read_receipt": True,
+                    "can_write": True,
+                    "collaboration_only": True,
+                    "unique_external_key": True,
+                    "immutable_write_snapshot": True,
+                    "external_key_field": "external_no",
+                    "fingerprint_field": "origin",
+                    "field_map": {"order_no": "order_no", "amount": "amount"},
+                },
+            )
+
+    case.app.state.external_transport = Evidence()
+    bitable = accepted(
+        case.client.post(
+            f"{ROOT}/connectors",
+            headers=case.fde,
+            json={
+                "code": "feishu_bitable",
+                "name": "飞书多维表格",
+                "kind": "feishu_bitable",
+                "settings": {
+                    "app_id": "cli_red60",
+                    "base_id": "base_red60",
+                    "table_id": "tbl_red60",
+                    "datasource_id": source_id,
+                    "external_key_field": "external_no",
+                    "fingerprint_field": "origin",
+                    "field_map": {"order_no": "order_no", "amount": "amount"},
+                    "evidence_url": "https://evidence.invalid",
+                },
+                "credentials": {
+                    "app_secret": "synthetic-feishu-secret",
+                    "evidence_token": "synthetic-evidence",
+                },
+            },
+        ),
+        201,
+    )
+    feishu = verify(case, bitable)
+    kingdee = verify(case, connector(case, "kingdee"))
+    assert case.target.writes() == []
+    return source_id, [step(feishu, "bitable_write"), step(kingdee, "kingdee_draft")]
 
 
 def consume(case: Case) -> None:

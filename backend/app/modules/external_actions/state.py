@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, require_fresh_web_authority
 from app.infra.worker_queue import enqueue
 from app.modules.external_actions.models import Control, Run, RunEvent, Step
 from app.modules.external_actions.orders import Order, require_order
@@ -93,8 +93,8 @@ def run_view(run: Run, steps: list[Step]) -> JsonObject:
         "version": run.version,
         "proposal_id": run.proposal_id,
         "order_no": run.order_no,
-        "contract_no": run.contract_no,
-        "amount": format(run.amount, "f"),
+        "contract_no": None if run.mode == "replay" else run.contract_no,
+        "amount": None if run.mode == "replay" else format(run.amount, "f"),
         "mode": run.mode,
         "stop_reason": run.stop_reason,
         "operator_id": run.operator_id,
@@ -110,7 +110,12 @@ def record(
     event: str,
     user: int | None,
     step: Step | None = None,
+    *,
+    evaluation: JsonObject | None = None,
 ) -> None:
+    snapshot = run_view(run, steps)
+    if evaluation is not None:
+        snapshot["evaluation"] = evaluation
     db.add(
         RunEvent(
             run_id=run.id,
@@ -119,7 +124,7 @@ def record(
             status=run.status,
             actor_id=user,
             step_id=step.id if step else None,
-            snapshot=run_view(run, steps),
+            snapshot=snapshot,
         )
     )
     audit(db, user, run.workspace_id, f"external.run.{event}", run.id)
@@ -182,9 +187,18 @@ def protect(cipher: CredentialCipher, context: PermissionContext) -> str:
 
 
 def restore(
-    cipher: CredentialCipher, token: str, db: Session, permission: str
+    cipher: CredentialCipher,
+    token: str,
+    db: Session,
+    permission: str,
+    *,
+    lock: bool = True,
 ) -> PermissionContext:
-    context = WebAuthority.model_validate_json(cipher.decrypt(token)).recheck(db, lock_binding=True)
+    authority = WebAuthority.model_validate_json(cipher.decrypt(token))
+    context = authority.recheck(db)
+    if lock:
+        require_fresh_web_authority(db, context, permission)
+        context = authority.recheck(db, lock_binding=True)
     if context.is_fde_admin or not context.allows(permission):
         raise HTTPException(403, "原会话的外部动作权限已收回")
     return context
@@ -211,6 +225,7 @@ def stop_version(run: Run, steps: list[Step]) -> str:
         [
             run.source_version,
             run.id,
+            run.version,
             run.control_version,
             run.stop_reason,
             [(item.id, item.connector_version, item.status) for item in steps],
@@ -249,6 +264,18 @@ def queue_run(db: Session, run: Run) -> None:
     run.task_id = enqueue(
         db, run.workspace_id, TASK_KIND, {"run_id": run.id, "order_no": run.order_no}
     )
+
+
+def hold_stop(db: Session, stops: StopPort, run: Run, steps: list[Step], reason: str) -> None:
+    """缺少当前事实或拍板人时，也要持久化停止并保留按单重算入口。"""
+    run.status, run.stop_reason, run.task_id, run.approval = "stop", reason, None, None
+    run.proposal_id = None
+    try:
+        with db.begin_nested():
+            open_stop(db, stops, run, steps, reason)
+    except HTTPException as error:
+        if error.status_code not in {403, 404, 409}:
+            raise
 
 
 def encode_target(cipher: CredentialCipher, target: Target) -> str:

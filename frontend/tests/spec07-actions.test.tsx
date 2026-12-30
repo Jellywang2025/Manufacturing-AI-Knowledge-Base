@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { ExternalActionsPage } from '../src/features/external-actions';
+import { confirmedSteps } from '../src/features/external-actions/ActionDialogs';
 import type { Run } from '../src/features/external-actions/api';
 import { ApiError, type Api } from '../src/lib/api';
 import { BrowserSearchProvider } from '../src/lib/use-optional-search';
@@ -35,6 +36,19 @@ function panel(api: Api, permissions: string[], url = '/business/external-action
 }
 
 describe('Spec-07 受控外部动作工作台', () => {
+  it('同 ID 换版须重新选择，原版本不会被替换成新版', async () => {
+    const original = { id: 7, version: 2, name: '飞书补录', kind: 'feishu_bitable', target_label: '旧目标' };
+    const request = vi.fn(async () => ({ ...original, version: 4, target_label: '新目标' }));
+    const choices = [{ target: original, action: 'bitable_write' }];
+    await expect(confirmedSteps(request as unknown as Api, choices)).rejects.toThrow('版本已变化');
+    expect(request).toHaveBeenCalledWith('/external-actions/connectors/7/selection');
+    expect(choices[0].target.version).toBe(2);
+    request.mockResolvedValue(original);
+    await expect(confirmedSteps(request as unknown as Api, choices)).resolves.toEqual([
+      { connector_id: 7, connector_version: 2, action: 'bitable_write' },
+    ]);
+  });
+
   it('财务只按当前版本查证待核步骤，成功后刷新回执并收起操作', async () => {
     let settled = false;
     const request = vi.fn(async (path: string, input?: Parameters<Api>[1]) => {

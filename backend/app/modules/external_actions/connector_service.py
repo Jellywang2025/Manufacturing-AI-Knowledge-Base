@@ -3,15 +3,16 @@
 from json import loads
 
 from fastapi import HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.crypto import CredentialCipher
-from app.modules.external_actions.models import Connector
+from app.modules.external_actions.models import Connector, ConnectorHistory
 from app.modules.external_actions.schemas import BitableSettings, configuration
 from app.modules.external_actions.transport import Target
 from app.modules.ingestion.connectors_bitable import connection_ids
 from app.modules.ingestion.models import Datasource
+from app.modules.system.audit import audit
 from app.modules.system.models import as_utc
 from app.spec07_ports import JsonObject
 
@@ -106,19 +107,61 @@ def load_connector(
 
 
 def view(row: Connector, *, settings: bool = False) -> JsonObject:
+    verified = row.verified and has_evidence_settings(row)
     result: JsonObject = {
         "id": row.id,
         "version": row.version,
         "code": row.code,
         "name": row.name,
+        "target_label": " / ".join(label for label in target_identity(row)[1:] if label),
         "kind": row.kind,
-        "enabled": row.enabled,
-        "verified": row.verified,
+        "enabled": row.enabled and verified,
+        "verified": verified,
         "created_at": as_utc(row.created_at).isoformat(),
     }
     if settings:
         result["settings"] = row.settings
     return result
+
+
+def has_evidence_settings(row: Connector) -> bool:
+    if row.kind not in {"feishu_bitable", "feishu_approval", "wecom", "dingtalk"}:
+        return True
+    return bool(row.settings.get("evidence_url"))
+
+
+def enabled_condition():
+    return (
+        Connector.enabled.is_(True)
+        & Connector.verified.is_(True)
+        & or_(
+            Connector.kind.not_in(("feishu_bitable", "feishu_approval", "wecom", "dingtalk")),
+            Connector.settings["evidence_url"].as_string().is_not(None),
+        )
+    )
+
+
+def connector_history(db: Session, row: Connector, user: int | None, status: str) -> None:
+    db.add(
+        ConnectorHistory(
+            connector_id=row.id,
+            version=row.version,
+            status=status,
+            actor_id=user,
+            snapshot=view(row, settings=True),
+        )
+    )
+    audit(db, user, row.workspace_id, f"external.connector.{status}", row.id)
+
+
+def verification_failed(
+    db: Session, connector_id: int, version: int, workspace: int, user: int | None = None
+) -> None:
+    row = load_connector(db, workspace, connector_id, lock=True)
+    if row.version == version and (row.enabled or row.verified):
+        row.version += 1
+        row.enabled = row.verified = False
+        connector_history(db, row, user, "verification_failed")
 
 
 def target_identity(row: Connector) -> tuple[str, ...]:

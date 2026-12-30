@@ -15,6 +15,7 @@ const labels: Record<string, string> = {
   base_url: '目标网关 HTTPS 地址', account_id: '账套 / 组织 / 平台模板标识',
   form_id: '草稿表单标识', target_id: '目标用户 / 审批定义 / 通知操作标识',
   app_secret: '应用密钥', username: '目标授权身份', token: '目标访问令牌',
+  evidence_url: '权限与回执网关 HTTPS 地址', evidence_token: '证据网关访问令牌',
 };
 const businessFields = { order_no: '订单号', amount: '订单金额', contract_no: '合同号' };
 const required = [{ required: true, message: '请填写此项' }];
@@ -23,15 +24,15 @@ function schema(template: Template | undefined) {
   if (!template || !template.executable) return { config: [], secrets: [] };
   switch (template.kind) {
     case 'feishu_bitable':
-      return { config: ['app_id', 'base_id', 'table_id', 'datasource_id', 'fingerprint_field', 'external_key_field'],
-        secrets: ['app_secret'] };
+      return { config: ['app_id', 'base_id', 'table_id', 'datasource_id', 'fingerprint_field', 'external_key_field', 'evidence_url'],
+        secrets: ['app_secret', 'evidence_token'] };
     case 'kingdee':
       return { config: ['base_url', 'account_id', 'form_id', 'external_key_field'],
         secrets: ['app_id', 'app_secret', 'username'] };
     case 'wecom':
     case 'dingtalk':
     case 'feishu_approval':
-      return { config: ['app_id', 'account_id', 'target_id'], secrets: ['app_secret'] };
+      return { config: ['app_id', 'account_id', 'target_id', 'evidence_url'], secrets: ['app_secret', 'evidence_token'] };
     default:
       return { config: ['base_url', 'target_id'], secrets: ['token'] };
   }
@@ -89,7 +90,7 @@ export function ConnectorEditor({ api, templates, item, onSaved, onClosed }: {
     {template && <>
       {!template.executable && <Alert showIcon type="info" message="此模板可预览和保存字段绑定" />}
       {config.map((key) => <Form.Item preserve={false} key={key} name={['settings', key]} label={labels[key]} rules={required}>
-        {key === 'datasource_id' ? <InputNumber min={1} precision={0} /> : <Input maxLength={key === 'base_url' ? 400 : 120} />}
+        {key === 'datasource_id' ? <InputNumber min={1} precision={0} /> : <Input maxLength={key.endsWith('_url') ? 400 : 120} />}
       </Form.Item>)}
       {secrets.map((key) => <Form.Item preserve={false} key={key} name={['credentials', key]} label={labels[key]}
         rules={item ? [] : required}>

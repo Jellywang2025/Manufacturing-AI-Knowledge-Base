@@ -1,7 +1,9 @@
 """订单按生效落仓映射和当前组织行域解析。"""
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
+from itertools import islice
 
 from fastapi import HTTPException
 from sqlalchemy import false, func, or_, select, true, union_all
@@ -19,8 +21,11 @@ from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_list_queries import trim
 from app.modules.knowledge.contract_projection_service import lock_mapping
+from app.modules.ontology.catalog import mapping_view
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
+from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.otc.facts import decimal_value
+from app.modules.system.models import AuditLog
 from otc_domain_pack.mapping_schemas import Draft
 
 
@@ -49,13 +54,45 @@ def find_order(
     number: str,
     *,
     lock: bool = True,
+    as_of: datetime | None = None,
 ) -> Order | None:
     if not number or "\x00" in number:
         return None
     workspace = context.selected_workspace()
     if lock:
         lock_mapping(db, workspace)
-    mapping = ontology_queries(db, context).active_mapping()
+    if as_of is None:
+        mapping = ontology_queries(db, context).active_mapping()
+        visible_batches = None
+    else:
+        historical = db.scalar(
+            select(MappingVersion)
+            .where(
+                MappingVersion.workspace_id == workspace,
+                MappingVersion.created_at <= as_of,
+            )
+            .order_by(MappingVersion.created_at.desc(), MappingVersion.id.desc())
+            .limit(1)
+        )
+        mapping = mapping_view(historical) if historical else None
+        # 以完成审计作为录入证据，上传发起早于截止时间不表示内容当时已经可见。
+        visible_batches = set(
+            db.scalars(
+                select(IngestionBatch.id).where(
+                    IngestionBatch.workspace_id == workspace,
+                    IngestionBatch.created_at <= as_of,
+                    IngestionBatch.status == "completed",
+                    select(AuditLog.id)
+                    .where(
+                        AuditLog.workspace_id == workspace,
+                        AuditLog.action == "ingestion.batch.completed",
+                        AuditLog.resource_id == IngestionBatch.id,
+                        AuditLog.created_at <= as_of,
+                    )
+                    .exists(),
+                )
+            )
+        )
     if mapping is None:
         return None
     draft = Draft.model_validate(mapping.public_draft)
@@ -64,8 +101,25 @@ def find_order(
     }
     with read_landed_catalog(db, context, source_tables=tables) as landed:
         source = AnalyticsWarehouse(landed, context, mapping, draft=draft)
-        if number not in source.related_keys("sales_orders", "sales_order_no", {number}):
+        if visible_batches is None and number not in source.related_keys(
+            "sales_orders", "sales_order_no", {number}
+        ):
             return None
+        if visible_batches is not None:
+            matches = (
+                row
+                for binding in source.bindings("sales_orders")
+                if (field := binding.fields.get("sales_order_no"))
+                for row in source.scan(
+                    binding,
+                    (field,),
+                    relation=(field, (number,)),
+                    within_scope=False,
+                    visible_batches=visible_batches,
+                )
+            )
+            if len(list(islice(matches, 2))) != 1:
+                return None
         for binding in source.bindings("sales_orders"):
             fields = binding.fields
             required = {"sales_order_no", "contract_no", "order_amount"}
@@ -85,9 +139,13 @@ def find_order(
                 identity=True,
                 fingerprint=True,
                 relation=(fields["sales_order_no"], (number,)),
+                visible_batches=visible_batches,
             )
             for batch, _, position, witness, order, contract, raw_amount, *extra in rows:
                 amount = decimal_value(raw_amount)
+                contract_no = text_value(contract)
+                if not 0 < len(contract_no) <= 120 or any(ord(char) < 32 for char in contract_no):
+                    raise HTTPException(409, "销售订单的合同号缺失或格式无效，请核对原单数据")
                 if (
                     text_value(order) != number
                     or not isinstance(batch, int)
@@ -95,7 +153,6 @@ def find_order(
                     or amount is None
                     or not 0 <= amount < Decimal("1e22")
                     or amount != amount.quantize(Decimal("0.000001"))
-                    or not text_value(contract)
                 ):
                     continue
                 if (
@@ -117,7 +174,7 @@ def find_order(
                 )
                 return Order(
                     number,
-                    text_value(contract),
+                    contract_no,
                     amount,
                     batch,
                     position,

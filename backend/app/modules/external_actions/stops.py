@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
 
 from app.core.policy import PermissionContext, current_web_operation_condition
-from app.modules.external_actions.access import APPROVE, SUBMIT
+from app.modules.external_actions.access import APPROVE, SUBMIT, actor
 from app.modules.external_actions.models import Run
 from app.modules.external_actions.orders import order_scope
 from app.modules.external_actions.policy import step_target
@@ -76,8 +76,17 @@ class ExternalStops:
                 run = run_row(db, workspace, identifier, lock=True)
                 if run.status != "stop":
                     return None
+                control(db, workspace, lock=True)
                 run_order(db, run, context)
             steps = run_steps(db, run)
+            if lock:
+                for step in sorted(steps, key=lambda item: item.connector_id):
+                    if step.status == "pending":
+                        try:
+                            step_target(db, self.app.state.credential_cipher, run, step)
+                        except HTTPException:
+                            # 已停用或旧版目标仍可看见并驳回。批准时再次严格检查。
+                            pass
         except HTTPException:
             return None
         return StopFacts(
@@ -116,13 +125,15 @@ class ExternalStops:
             if current.halted or current.mode != "controlled":
                 raise HTTPException(409, "请先解除熔断并进入受控档")
             cipher = self.app.state.credential_cipher
-            owner = restore(cipher, run.authority, db, SUBMIT)
-            run_order(db, run, owner)
             for step in steps:
                 if step.status == "pending":
                     step_target(db, cipher, run, step)
+            owner = restore(cipher, run.authority, db, SUBMIT)
+            approver = actor(db, context, APPROVE)
+            run_order(db, run, owner, lock_source=False)
+            run_order(db, run, approver, lock_source=False)
             run.control_version = current.version
-            run.approval = protect(cipher, context)
+            run.approval = protect(cipher, approver)
             queue_run(db, run)
         else:
             run.status = "rejected"

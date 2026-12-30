@@ -97,31 +97,46 @@ export function VersionHistory<T>({ api, path, revision, labels, statusLabels, s
   </>;
 }
 
-export function RunDetails({ api, id, workspace, revision, mayReconcile, onDismiss, refresh }: {
-  api: Api; id: number; workspace: number; revision: number; mayReconcile: boolean; onDismiss: () => void; refresh: () => void;
+export function RunDetails({ api, id, workspace, revision, mayReconcile, recover, onDismiss, refresh }: {
+  api: Api; id: number; workspace: number; revision: number; mayReconcile: boolean;
+  recover?: (row: Run) => void; onDismiss: () => void; refresh: () => void;
 }) {
   const [params, write] = useOptionalSearch();
   const showHistory = params.get('externalRunTab') === 'history';
   const detail = useResource<Run>(api, `${root}/runs/${id}`, revision, false, true);
   const commands = useAction(api, refresh);
   const row = detail.error ? undefined : detail.value;
-  const stopUrl = `/business/inbox?workspace=${workspace}&kind=proposal`;
+  const stopUrl = `/business/inbox?workspace=${workspace}&proposal=${row?.proposal_id}`;
+  const evaluation = row?.evaluation;
+  const outstanding = row?.steps.filter((step) => step.status !== 'succeeded') ?? [];
   return <WorkbenchDrawer title={row ? `外部动作 · ${row.order_no}` : '外部动作详情'} onDismiss={onDismiss}>
     {detail.error && <Alert type="error" showIcon message={detail.error} />}
     {detail.pending && <Typography.Text>正在读取动作回执</Typography.Text>}
     {row && <Space direction="vertical" size="large" className="external-actions-stack">
       <Descriptions size="small" column={2} items={[
         { key: 'order', label: '销售订单', children: row.order_no },
-        { key: 'amount', label: '订单金额（元）', children: row.amount },
-        { key: 'contract', label: '关联原单', children: <a href={`/knowledge/contracts?workspace=${workspace}&contract_no=${encodeURIComponent(row.contract_no)}`}>{row.contract_no}</a> },
+        { key: 'amount', label: '订单金额（元）', children: row.amount ?? evaluation?.facts?.amount ?? '缺少证据' },
+        { key: 'contract', label: '关联原单', children: row.contract_no
+          ? <a href={`/knowledge/contracts?workspace=${workspace}&contract_no=${encodeURIComponent(row.contract_no)}`}>{row.contract_no}</a>
+          : evaluation?.facts?.contract_no ?? '缺少证据' },
         { key: 'mode', label: '提交档位', children: modes[row.mode] },
         { key: 'status', label: '状态', children: <Tag color={runColor(row.status)}>{runStatus[row.status]}</Tag> },
       ]} />
       {row.stop_reason && <Alert type="warning" showIcon message={row.stop_reason}
         action={row.proposal_id ? <Button type="link" href={stopUrl}>前往待我拍板</Button> : undefined} />}
+      {evaluation && <Descriptions size="small" column={1} items={[
+        ...(evaluation.as_of ? [{ key: 'asof', label: '回放截止', children: dateLabel(evaluation.as_of) }] : []),
+        { key: 'evaluation', label: '评估结果', children: evaluation.message ?? evaluation.reason ??
+          (evaluation.decision === 'eligible' ? '满足自动放行条件' : '待人工拍板') },
+        ...(evaluation.comparison ? [{ key: 'comparison', label: '人工对照', children: evaluation.comparison.status === 'pending'
+          ? '尚无同一原单版本的人工处置' : evaluation.comparison.decision === 'approved' ? '人工批准' : '人工驳回' }] : []),
+      ]} />}
       <Space>
         <Button type={showHistory ? 'default' : 'primary'} onClick={() => write('externalRunTab')}>步骤回执</Button>
         <Button type={showHistory ? 'primary' : 'default'} onClick={() => write('externalRunTab', 'history')}>动作历史</Button>
+        {recover && ['stop', 'compensation'].includes(row.status) && outstanding.length > 0
+          && outstanding.every((step) => ['pending', 'failed'].includes(step.status) && !step.receipt_no)
+          && <Button onClick={() => recover(row)}>重新核算待派发步骤</Button>}
       </Space>
       {showHistory ? <VersionHistory<Run> api={api} path={`${root}/runs/${id}/history`} revision={revision}
         labels={eventStatus} statusLabels={runStatus} selection="externalRunEvent"
@@ -140,7 +155,7 @@ export function RunDetails({ api, id, workspace, revision, mayReconcile, onDismi
               <Button type="primary" loading={commands.pending} onClick={() => {
                 void commands.send(`/runs/${id}/steps/${step.id}/reconcile`, { version: row.version, action: 'check' });
               }}>按单号查证</Button>
-              {step.status === 'failed' && ['kingdee_draft', 'bitable_write'].includes(step.action) &&
+              {step.status === 'failed' &&
                 <Button disabled={commands.pending} onClick={() => {
                   void commands.send(`/runs/${id}/steps/${step.id}/reconcile`, { version: row.version, action: 'retry' });
                 }}>补办此步骤</Button>}

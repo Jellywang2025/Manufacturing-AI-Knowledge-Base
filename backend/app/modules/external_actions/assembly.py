@@ -40,6 +40,7 @@ AUDIT_ACTIONS = {
     "external.run.approved": "批准外部动作",
     "external.run.rejected": "驳回外部动作",
     "external.run.stopped": "拦截未派发外部动作并转人工拍板",
+    "external.run.recovered": "按当前事实重算未派发外部动作",
     "external.run.dispatching": "登记外部动作派发",
     "external.run.receipt": "保存外部动作回执",
     "external.run.interrupted": "登记外部派发中断",

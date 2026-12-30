@@ -1,7 +1,7 @@
 """连接器配置、版本历史和锁内绑定检查。"""
 
 from json import dumps
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import AwareDatetime
@@ -9,16 +9,29 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.policy import WebContext
+from app.core.policy import WebContext, current_web_operation_condition
 from app.infra.db import Database
-from app.modules.external_actions.access import READ, Admin, Reader, actor, denied
+from app.modules.external_actions.access import (
+    READ,
+    Admin,
+    AsyncWeb,
+    Reader,
+    actor,
+    denied,
+    threaded_db,
+)
 from app.modules.external_actions.connector_service import (
     cipher,
     credentials,
+    enabled_condition,
     load_connector,
     target_for,
+    verification_failed,
     version_is,
     view,
+)
+from app.modules.external_actions.connector_service import (
+    connector_history as record,
 )
 from app.modules.external_actions.models import Connector, ConnectorHistory
 from app.modules.external_actions.schemas import (
@@ -27,15 +40,16 @@ from app.modules.external_actions.schemas import (
     ConnectorEdit,
     KingdeeSettings,
     NoticeSettings,
+    VerifiedVendorSettings,
     Versioned,
     configuration,
     gateway_url,
 )
-from app.modules.external_actions.transport import invoke
-from app.modules.system.audit import audit
+from app.modules.external_actions.transport import Target, invoke
 from app.modules.system.models import as_utc
 from app.modules.system.schemas import Id
 from app.spec07_ports import JsonObject
+from app.web_authority import WebAuthority
 
 router = APIRouter(prefix="/external-actions", tags=["受控外部动作"])
 Search = Annotated[str | None, Query(max_length=120)]
@@ -43,19 +57,6 @@ Limit = Annotated[int, Query(ge=1, le=100)]
 Offset = Annotated[int, Query(ge=0, le=2_147_483_647)]
 From = Annotated[AwareDatetime | None, Query(alias="from")]
 To = Annotated[AwareDatetime | None, Query(alias="to")]
-
-
-def record(db: Session, row: Connector, user: int | None, status: str) -> None:
-    db.add(
-        ConnectorHistory(
-            connector_id=row.id,
-            version=row.version,
-            status=status,
-            actor_id=user,
-            snapshot=view(row, settings=True),
-        )
-    )
-    audit(db, user, row.workspace_id, f"external.connector.{status}", row.id)
 
 
 def validate(
@@ -67,6 +68,11 @@ def validate(
         if isinstance(form, (KingdeeSettings, NoticeSettings)):
             settings["base_url"] = gateway_url(
                 form.base_url,
+                allow_loopback=getattr(request.app.state, "external_transport", None) is not None,
+            )
+        if isinstance(form, VerifiedVendorSettings) and form.evidence_url:
+            settings["evidence_url"] = gateway_url(
+                form.evidence_url,
                 allow_loopback=getattr(request.app.state, "external_transport", None) is not None,
             )
         return settings
@@ -97,12 +103,31 @@ def templates(context: WebContext) -> dict[str, list[JsonObject]]:
 
 @router.get("/connectors")
 def connectors(
-    db: Database, context: Reader, q: Search = None, limit: Limit = 20, offset: Offset = 0
+    db: Database,
+    context: Reader,
+    q: Search = None,
+    limit: Limit = 20,
+    offset: Offset = 0,
+    status: Literal["enabled", "disabled", "preview"] | None = None,
 ):
-    query = select(Connector).where(Connector.workspace_id == context.selected_workspace())
-    if not context.is_fde_admin:
-        query = query.where(Connector.enabled.is_(True), Connector.verified.is_(True))
+    current = WebAuthority.capture(context).recheck(db)
+    query = select(Connector).where(
+        Connector.workspace_id == current.selected_workspace(),
+        current_web_operation_condition(current, READ),
+    )
+    enabled = enabled_condition()
+    previews = Connector.kind.in_(
+        [kind for kind, template in TEMPLATES.items() if template.tier == 2]
+    )
+    if not current.is_fde_admin or status == "enabled":
+        query = query.where(enabled, ~previews)
+    if status == "disabled":
+        query = query.where(~enabled, ~previews)
+    elif status == "preview":
+        query = query.where(previews)
     if q:
+        if "\x00" in q:
+            raise HTTPException(422, "搜索条件无效")
         query = query.where(
             Connector.name.icontains(q, autoescape=True)
             | Connector.code.icontains(q, autoescape=True)
@@ -110,6 +135,22 @@ def connectors(
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     rows = db.scalars(query.order_by(Connector.id.desc()).limit(limit).offset(offset))
     return {"items": [view(row) for row in rows], "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/connectors/{connector_id}/selection")
+def connector_selection(connector_id: Id, db: Database, context: Reader) -> JsonObject:
+    current = WebAuthority.capture(context).recheck(db)
+    row = db.scalar(
+        select(Connector).where(
+            Connector.workspace_id == current.selected_workspace(),
+            Connector.id == connector_id,
+            enabled_condition(),
+            current_web_operation_condition(current, READ),
+        )
+    )
+    if row is None or TEMPLATES[row.kind].tier != 1:
+        raise HTTPException(404, "找不到可选择的连接器版本")
+    return view(row)
 
 
 @router.post("/connectors", status_code=201)
@@ -210,28 +251,26 @@ async def verify_connector(
     connector_id: Id,
     form: Versioned,
     request: Request,
-    db: Database,
-    context: Admin,
+    context: AsyncWeb,
 ) -> JsonObject:
-    try:
+    if not context.is_fde_admin:
+        raise HTTPException(403, "连接器管理需要实施权限")
+
+    def stage(db: Session, outcome: tuple[Target | None, int | None] | None = None):
         row = load_connector(db, context.selected_workspace(), connector_id, lock=True)
-        actor(db, context)
         version_is(row.version, form.version)
         if TEMPLATES[row.kind].tier != 1:
             raise HTTPException(409, "此模板仅支持预览和字段绑定")
-        target, binding_version = target_for(db, cipher(request), row, established=False)
-        db.rollback()
-        result = await invoke(request.app, target, "verify")
-        row = load_connector(db, context.selected_workspace(), connector_id, lock=True)
+        try:
+            target, binding_version = target_for(db, cipher(request), row, established=False)
+        except (HTTPException, ValueError):
+            target, binding_version = None, None
         actual = actor(db, context)
-        version_is(row.version, form.version)
-        _, current_binding = target_for(db, cipher(request), row, established=False)
-        if result.status != "succeeded" or current_binding != binding_version:
-            if row.enabled or row.verified:
-                row.version += 1
-                row.enabled = row.verified = False
-                record(db, row, actual.user_id, "verification_failed")
-                db.commit()
+        if outcome is None and target is not None:
+            return (target, binding_version), None
+        if target is None or outcome != (target, binding_version):
+            verification_failed(db, row.id, form.version, row.workspace_id, actual.user_id)
+            db.commit()
             raise HTTPException(409, "目标授权或安全能力未通过核验")
         row.version += 1
         row.enabled = row.verified = True
@@ -241,9 +280,25 @@ async def verify_connector(
         record(db, row, actual.user_id, "verified")
         data = view(row)
         db.commit()
+        return None, data
+
+    try:
+        prepared, _ = await threaded_db(request, stage)
+        assert prepared is not None
+        target, _ = prepared
+        assert target is not None
+        result = await invoke(request.app, target, "verify")
+        _, data = await threaded_db(
+            request,
+            lambda db: stage(
+                db,
+                prepared if result.status == "succeeded" else (None, None),
+            ),
+        )
+        assert data is not None
         return data
     except HTTPException:
-        denied(request, db, context, connector_id)
+        await threaded_db(request, lambda db: denied(request, db, context, connector_id))
         raise
 
 

@@ -7,14 +7,15 @@ from fastapi import FastAPI, HTTPException
 from sqlalchemy.orm import Session
 
 from app.infra.worker_queue import Claim, Queue, finish, ticks, utc_now
-from app.modules.external_actions.access import compensation_owner
+from app.modules.external_actions.access import compensation_owner, short_fence
+from app.modules.external_actions.connector_service import verification_failed
 from app.modules.external_actions.models import Run, Step
 from app.modules.external_actions.policy import release_step
 from app.modules.external_actions.state import (
     TASK_KIND,
     control,
     encode_target,
-    open_stop,
+    hold_stop,
     operation,
     record,
     run_row,
@@ -88,10 +89,14 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             steps = run_steps(db, run)
             active = next((entry for entry in steps if entry.status == "dispatching"), None)
             if active is not None:
-                apply_receipt(
-                    db, run, steps, active, Result("unknown", error="派发进程中断，待按单核对")
-                )
                 run.version += 1
+                if active.target_snapshot is None:
+                    active.status, active.dispatch_until = "pending", None
+                    hold_stop(db, app.state.stops, run, steps, "派发许可未登记，当前步骤未发出")
+                else:
+                    apply_receipt(
+                        db, run, steps, active, Result("unknown", error="派发进程中断，待按单核对")
+                    )
                 record(db, run, steps, "interrupted", None, active)
                 finish(task, "SUCCEEDED")
                 return
@@ -104,7 +109,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                 target, binding_version = release_step(db, app, current, run, step)
             except HTTPException:
                 run.version += 1
-                open_stop(db, app.state.stops, run, steps, "原会话、订单、目标授权或控制配置已变化")
+                hold_stop(db, app.state.stops, run, steps, "原会话、订单、目标授权或控制配置已变化")
                 record(db, run, steps, "stopped", None, step)
                 finish(task, "SUCCEEDED")
                 return
@@ -113,7 +118,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             step.attempt += 1
             attempt = step.attempt
             step.dispatch_until = utc_now() + timedelta(seconds=BUDGET + 5)
-            step.target_snapshot = encode_target(app.state.credential_cipher, target)
+            step.target_snapshot = None
             if binding_version is not None:
                 source = target.settings["datasource_id"]
                 assert isinstance(source, int)
@@ -125,9 +130,14 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
             record(db, run, steps, "dispatching", None, step)
             outbound = operation(run, step)
 
-        def fence(step_id: int = step_id, attempt: int = attempt) -> None:
+        def fence(
+            step_id: int = step_id,
+            attempt: int = attempt,
+            reserved=target,
+            reserved_binding=binding_version,
+        ) -> None:
             # 令牌和只读能力准备可能耗时。在真正 POST 之前再次跨事务核对。
-            with queue.factory.begin() as db:
+            def check(db: Session) -> None:
                 if queue.owned(db, claim) is None:
                     raise HTTPException(409, "派发租约已失效")
                 row = run_row(db, claim.workspace_id, identifier, lock=True)
@@ -139,7 +149,14 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                 ):
                     raise HTTPException(409, "派发登记已变更")
                 current = control(db, row.workspace_id, lock=True)
-                release_step(db, app, current, row, entry)
+                latest, latest_binding = release_step(db, app, current, row, entry)
+                if (latest, latest_binding) != (reserved, reserved_binding):
+                    raise HTTPException(409, "目标授权已变化，请重新核验")
+                if queue.owned(db, claim) is None:
+                    raise HTTPException(409, "派发租约已失效")
+                entry.target_snapshot = encode_target(app.state.credential_cipher, latest)
+
+            short_fence(app, check)
 
         try:
             result = asyncio.run(invoke(app, target, "send", outbound, before_send=fence))
@@ -158,10 +175,14 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
                 finish(task, "FAILED", "外发登记已更新")
                 return
             run.version += 1
-            if result is None:
+            if result is None or step.target_snapshot is None:
+                if result is not None:
+                    verification_failed(
+                        db, step.connector_id, step.connector_version, run.workspace_id
+                    )
                 step.status = "pending"
                 step.dispatch_until = None
-                open_stop(db, app.state.stops, run, steps, "外发前复查未通过，未发出当前步骤")
+                hold_stop(db, app.state.stops, run, steps, "外发前复查未通过，未发出当前步骤")
                 record(db, run, steps, "stopped", None, step)
             else:
                 apply_receipt(db, run, steps, step, result)
