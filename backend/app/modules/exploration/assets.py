@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import datetime
 from typing import Literal
 
 import anyio
@@ -22,13 +23,21 @@ from app.modules.exploration.models import AssetEvent, ExplorationAsset, Monitor
 from app.modules.exploration.monitor import (
     AUTH_REQUIRED,
     audience,
+    authority_deadline,
+    authorization_expiry,
     epoch,
     monitor_actor,
     observe,
     require_monitor_access,
 )
 from app.modules.exploration.planning import READ, SAVE, TOOLS, Plan
-from app.modules.exploration.reads import METRICS, TIMEOUT, expired, statement_budget
+from app.modules.exploration.reads import (
+    METRICS,
+    TIMEOUT,
+    commit_with_budget,
+    expired,
+    statement_budget,
+)
 from app.modules.exploration.service import Exploration, left
 from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
 from app.modules.rule_assets.lifecycle import stage_asset
@@ -88,6 +97,7 @@ def lookup(db: Database, context: PermissionContext, asset_id: int, *, lock: boo
 
 
 def view(row: ExplorationAsset, status: str | None = None) -> JsonObject:
+    expiry = authorization_expiry(row)
     return {
         "id": row.id, "kind": row.kind, "title": row.title, "status": status or row.status, "version": row.version,
         "guide_id": row.guide_id, "created_at": as_utc(row.created_at).isoformat(),
@@ -95,6 +105,7 @@ def view(row: ExplorationAsset, status: str | None = None) -> JsonObject:
         "next_run_at": as_utc(row.next_run_at).isoformat() if row.next_run_at else None,
         "last_run_at": as_utc(row.last_run_at).isoformat() if row.last_run_at else None,
         "last_run_status": row.last_run_status,
+        "authorization_expires_at": expiry.isoformat() if expiry else None,
     }
 
 
@@ -197,17 +208,16 @@ async def create(
             title=form.title, kind=form.kind, status="pending" if guide else "active", version=1,
             path={"route": route.model_dump(mode="json"), "space_id": plan.space,
                   "question": saved.form.question, "authority": authority.model_dump(mode="json"),
+                  "authorization_expires_at": request.state.exploration_session_expires_at.isoformat(),
                   "audience": audience(current), "epoch": 1,
                   "scopes": {tool: scope.model_dump(mode="json") for tool, scope in (plan.scopes or {}).items()}},
             created_at=now, updated_at=now,
-            next_run_at=next_business_day(now) if form.kind == "monitor" else None,
+            next_run_at=now if form.kind == "monitor" else None,
         )
         db.add(row)
         db.flush()
         event(db, row, None)
-        db.flush()
-        left(deadline)
-        db.commit()
+        commit_with_budget(db, deadline)
         return {"id": row.id, "version": row.version, "status": row.status, "guide_id": guide}
 
     return await asset_transaction(request, write)
@@ -246,10 +256,14 @@ async def update(
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
     deadline = request.state.exploration_deadline
-    return await asset_transaction(request, lambda db: edit_monitor(db, context, asset_id, form, deadline))
+    return await asset_transaction(request, lambda db: edit_monitor(
+        db, context, asset_id, form, deadline, request.state.exploration_session_expires_at,
+    ))
 
 
-def edit_monitor(db: Database, context: PermissionContext, asset_id: Id, form: UpdateInput, deadline: float) -> JsonObject:
+def edit_monitor(
+    db: Database, context: PermissionContext, asset_id: Id, form: UpdateInput, deadline: float, expires_at: datetime,
+) -> JsonObject:
     lock_contract_confirmation(db, context.selected_workspace())
     row = lookup(db, context, asset_id, lock=True)
     current = fresh_actor(db, context, SAVE, enterprise_only=True)
@@ -261,7 +275,11 @@ def edit_monitor(db: Database, context: PermissionContext, asset_id: Id, form: U
         raise HTTPException(409, "请在场景指导书库管理指导书")
     before = view(row)
     row.title, row.status, row.updated_at = form.title, form.status, utc_now()
-    row.next_run_at = next_business_day(row.updated_at) if row.status == "active" else None
+    expiry = authorization_expiry(row)
+    row.next_run_at = (
+        min(next_business_day(row.updated_at), expiry) if row.status == "active" and expiry
+        and expiry > row.updated_at and row.last_run_status != AUTH_REQUIRED else None
+    )
     if form.reauthorize:
         require_monitor_access(row, current)
         previous = WebAuthority.model_validate(row.path.get("authority"))
@@ -271,15 +289,14 @@ def edit_monitor(db: Database, context: PermissionContext, asset_id: Id, form: U
             or previous.im_binding[0] != renewed.im_binding[0]
         ):
             raise HTTPException(403, "请从原绑定身份重新授权")
-        row.path = dict(row.path, authority=renewed.model_dump(mode="json"), audience=audience(current), epoch=epoch(row) + 1)
+        row.path = dict(row.path, authority=renewed.model_dump(mode="json"), audience=audience(current),
+                        epoch=epoch(row) + 1, authorization_expires_at=expires_at.isoformat())
         row.last_run_at = row.last_run_status = None
         if row.status == "active":
             row.next_run_at = row.updated_at
     row.version += 1
     event(db, row, before)
-    db.flush()
-    left(deadline)
-    db.commit()
+    commit_with_budget(db, deadline)
     return view(row)
 
 
@@ -300,7 +317,7 @@ async def run_monitor(
     authority = WebAuthority.capture(context)
     version = row.version
     require_monitor_access(row, context)
-    deadline = request.state.exploration_deadline
+    deadline = authority_deadline(row, request.state.exploration_deadline)
     callback = await exploration.prepare(context, form, recheck=authority.recheck, saved_plan=plan,
                                          permission=SAVE, deadline=deadline)
 
@@ -312,11 +329,11 @@ async def run_monitor(
                 raise HTTPException(409, "监控卡片已更新，请重新读取")
             monitor_actor(db, latest)
             value = callback(db)
+            monitor_actor(db, latest)
             require_monitor_access(latest, exploration.after_lock(db, context, authority.recheck, SAVE))
+            valid_until = authority_deadline(latest, deadline)
             observe(db, latest, utc_now(), str(value["status"]), value)
-            db.flush()
-            left(deadline)
-            db.commit()
+            commit_with_budget(db, valid_until)
             return value
 
     return await asset_transaction(request, deliver)

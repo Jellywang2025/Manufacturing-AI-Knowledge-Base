@@ -8,9 +8,9 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.policy import PermissionContext
 from app.infra.db import db_session
-from app.modules.exploration.authority import DENIED, ExploreContext
+from app.modules.exploration.authority import DENIED, ExploreContext, read_operation
 from app.modules.exploration.planning import READ
-from app.modules.exploration.reads import TIMEOUT, expired, statement_budget
+from app.modules.exploration.reads import TIMEOUT, commit_with_budget, expired, statement_budget
 from app.modules.exploration.service import Complete, Exploration, left
 from app.modules.system.audit import audit
 from app.spec07_ports import DraftInput, ExploreInput, JsonObject
@@ -30,9 +30,7 @@ def require(context: PermissionContext, permission: str) -> None:
 
 def finalize(db: Session, callback: Complete, deadline: float) -> JsonObject:
     result = callback(db)
-    db.flush()
-    left(deadline)
-    db.commit()
+    commit_with_budget(db, deadline)
     return result
 
 
@@ -58,22 +56,12 @@ async def query(
     deadline = request.state.exploration_deadline
     callback = await runtime(request).prepare(context, form, recheck=authority.recheck, deadline=deadline)
 
-    def release(db: Session) -> JsonObject:
-        try:
-            with statement_budget(db, deadline):
-                return finalize(db, callback, deadline)
-        except Exception as error:
-            if not expired(error):
-                raise
-            db.rollback()
-            return {"status": "timeout", "plan": [], "answer": TIMEOUT, "metrics": [],
-                    "evidence": [], "limitations": [TIMEOUT], "follow_up": None, "draft": None}
-
     try:
-        with anyio.fail_after(left(deadline)):
-            async with db_session(request) as db:
-                return await run_in_threadpool(release, db)
-    except TimeoutError:
+        # 查证回调只核事实和权限；事务关闭即释放结果复核锁，无需提交业务变更。
+        return await read_operation(request, deadline, callback)
+    except Exception as error:
+        if not expired(error):
+            raise
         return {"status": "timeout", "plan": [], "answer": TIMEOUT, "metrics": [],
                 "evidence": [], "limitations": [TIMEOUT], "follow_up": None, "draft": None}
 
@@ -112,9 +100,7 @@ async def draft(
         def record(db: Session) -> None:
             with statement_budget(db, deadline):
                 audit(db, context.user_id, context.selected_workspace(), DENIED)
-                db.flush()
-                left(deadline)
-                db.commit()
+                commit_with_budget(db, deadline)
 
         if perf_counter() < deadline:
             try:

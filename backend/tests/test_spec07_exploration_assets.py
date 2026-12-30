@@ -326,7 +326,8 @@ def test_monitor_observations_require_current_grant_and_explicit_reauthorization
         assert len(entries) == 3
 
 
-def test_shared_contract_is_not_reported_as_regional_total(site: Site) -> None:
+@pytest.mark.parametrize("linked", ["shared", "missing"])
+def test_uncovered_contract_is_not_reported_as_regional_total(site: Site, linked: str) -> None:
     chair = site.sign_in("老板")
     east = create_department(site.client, site.admin, "华东")["id"]
     west = create_department(site.client, site.admin, "华西")["id"]
@@ -341,7 +342,7 @@ def test_shared_contract_is_not_reported_as_regional_total(site: Site) -> None:
     land_sheet(site.client, site.admin, "sales_orders",
                ["sales_order_no", "contract_no", "department_id", "order_quantity"], [
                    ("TEST-ORDER-A", "TEST-CNT-COVERED", east, 1),
-                   ("TEST-ORDER-B", "TEST-CNT-SHARED", east, 1),
+                   ("TEST-ORDER-B", "TEST-CNT-SHARED" if linked == "shared" else "UNAVAILABLE-CNT", east, 1),
                    ("TEST-ORDER-C", "TEST-CNT-SHARED", west, 1),
                ])
     land_sheet(site.client, site.admin, "payments",
@@ -354,7 +355,11 @@ def test_shared_contract_is_not_reported_as_regional_total(site: Site) -> None:
     values = {item["code"]: item["value"] for item in response.json()["metrics"]}
     assert response.json()["status"] == "partial"
     assert values["paid_amount"] is None and values["outstanding_amount"] is None
-    assert values["covered_contract_count"] == values["unallocated_contract_count"] == "1"
+    assert values["covered_contract_count"] == "1"
+    if linked == "shared":
+        assert values["unallocated_contract_count"] == "1"
+    else:
+        assert "UNAVAILABLE-CNT" not in response.text and "unallocated_contract_count" not in values
     assert Decimal(values["verified_paid_amount"]) == 25 and Decimal(values["verified_outstanding_amount"]) == 75
 
 
@@ -384,9 +389,77 @@ def test_margin_revalidation_preserves_original_query_in_evidence(site: Site) ->
     form = MarginQuery(order_no=ORDER)
     prepare = site.app.state.exploration.prepare
     deliver = run(partial(prepare, context, form, recheck=recheck))
+    land_sheet(site.client, site.admin, "customers", ["customer_no", "customer_name"], [("LATE-UNRELATED", "无关客户")])
     with site.app.state.session_factory() as db:
         assert deliver(db)["evidence"][0]["query"] == form.model_dump(mode="json")
     port.version = 3
     with site.app.state.session_factory() as db, pytest.raises(HTTPException) as blocked:
         deliver(db)
     assert blocked.value.status_code == 409
+
+
+def test_cleaned_logout_tombstone_does_not_restore_expired_monitor(site: Site) -> None:
+    chair = site.sign_in("老板")
+    answer = site.client.post(QUERY, headers=chair, json=site.question(RECEIVABLE_QUESTION))
+    assert_status(answer, 200)
+    saved = site.client.post(ASSETS, headers=chair, json={
+        "kind": "monitor", "title": "有效期核对", "follow_up": answer.json()["follow_up"],
+    })
+    assert_status(saved, 201)
+    asset_id = saved.json()["id"]
+    url = f"{ASSETS}/{asset_id}"
+    assert_status(site.client.post(f"{url}/run", headers=chair), 200)
+    with site.app.state.session_factory.begin() as db:
+        row = db.get(ExplorationAsset, asset_id)
+        session = site.app.state.session_tokens.session(chair["Authorization"].split(maxsplit=1)[1])
+        expires_at = session.expires_at.isoformat()
+        persisted = row.path.get("authorization_expires_at")
+        assert persisted == expires_at
+        row.path = dict(row.path, authorization_expires_at=(utc_now() - timedelta(seconds=1)).isoformat())
+        # 常规清理后不存在旧会话墓碑，但会话的绝对期限仍已过去。
+        db.execute(delete(WebSessionRevocation).where(WebSessionRevocation.identifier == session.identifier))
+    renewed = site.sign_in("老板")
+    assert_status(site.client.post(f"{url}/run", headers=renewed), 401, 403)
+    observations = site.client.get(f"{url}/observations", headers=renewed)
+    assert_status(observations, 200)
+    assert observations.json()["authorization"] == AUTH_REQUIRED and observations.json()["items"] == []
+
+
+def test_unfiltered_delivery_stops_at_the_same_order_bound(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.modules.exploration import reads
+
+    monkeypatch.setattr(reads, "MAX_SCOPE_KEYS", 1)
+    response = site.client.post(QUERY, headers=site.sign_in("老板"),
+                                json=site.question("查全厂订单数量和已交付量"))
+    assert_status(response, 200)
+    assert response.json()["status"] == "missing"
+    assert not response.json()["evidence"] and not response.json()["metrics"]
+
+
+def test_margin_preview_refusal_preserves_the_cash_plan(site: Site) -> None:
+    class OutsideScope:
+        def query(self, _db, _context, _query):
+            raise HTTPException(404, "测试行域外原单")
+
+    site.app.state.margin = OutsideScope()
+    uid = site.account("老板")["user_id"]
+
+    def recheck(db):
+        actor = background_web_context(db, site.id, uid)
+        return replace(actor, permissions=actor.permissions | {"margin:read"})
+
+    with site.app.state.session_factory() as db:
+        context = recheck(db)
+    runtime = site.app.state.exploration
+    form = ExploreInput.model_validate(site.question(f"{RECEIVABLE_QUESTION} 另查不可见原单 PRIVATE-SO-01 的毛利。"))
+    result = run(runtime.plan, context, form, recheck)
+    assert [step["tool"] for step in result["plan"]] == ["receivables"] and result["follow_up"]
+    assert "PRIVATE-SO-01" not in str(result)
+    selected = form.model_copy(update={"follow_up": result["follow_up"]})
+    for question in (selected, form):
+        deliver = run(partial(runtime.prepare, context, question, recheck=recheck))
+        with site.app.state.session_factory() as db:
+            answer = deliver(db)
+        assert answer["status"] == "partial" and answer["evidence"]
+        assert any(metric["code"] == "overdue_receivables" for metric in answer["metrics"])
+        assert not any(metric["code"] == "margin" for metric in answer["metrics"])

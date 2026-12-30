@@ -102,11 +102,89 @@ def test_member_without_original_read_cannot_discover_or_prepare_draft():
     assert authorize_plan(member, form, local_route(form.question, None), DAY).restricted
 
 
+def test_mixed_questions_keep_narrow_scopes_and_survive_one_denied_tool():
+    form = ExploreInput(question="核对 E1 到账数，同时看华东利润")
+    model = Route(tools=["receivables", "margin"], order_no="E1", region="华东")
+    plan = authorize_plan(ACTOR, form, model, DAY)
+    steps = {step["tool"]: step for step in plan.steps()}
+    assert steps["receivables"]["order_no"] == "E1" and steps["receivables"]["region"] is None
+    assert steps["margin"]["region"] == "华东" and steps["margin"]["order_no"] is None
+    cash_only = replace(ACTOR, permissions=ACTOR.permissions - {"margin:read", "exploration:draft"})
+    for question in ("E1 回款；查华东毛利", "E1 回款；起草 SO-002 暂停发货提案"):
+        form = ExploreInput(question=question)
+        plan = authorize_plan(cash_only, form, local_route(question, None), DAY)
+        assert not plan.restricted and plan.route.tools == ["receivables"]
+        assert plan.steps()[0]["order_no"] == "E1"
+
+
+def test_unknown_intent_does_not_drop_an_explicit_filter():
+    form = ExploreInput(question="请给出 E1 回款，以及华东这一项的情况")
+    plan = authorize_plan(ACTOR, form, Route(tools=["receivables", "margin"], order_no="E1", region="华东"), DAY)
+    assert all(step.get("order_no") or step.get("region") for step in plan.steps())
+    assert "margin" not in plan.route.tools
+    detached = ExploreInput(question="查回款，华东这一项的情况；再看毛利")
+    unbound = authorize_plan(ACTOR, detached, Route(tools=["receivables", "margin"], region="华东"), DAY)
+    assert not unbound.steps() and unbound.limitations
+
+
+def test_structured_clause_citation_is_used_only_at_its_original_tool():
+    from app.modules.exploration.planning import IntentClause
+
+    form = ExploreInput(question="E1 的回款；华东这块的净贡献")
+    model = Route(tools=["receivables", "margin"], intents=[
+        IntentClause(tool="margin", quote="华东这块的净贡献"),
+    ])
+    plan = authorize_plan(ACTOR, form, model, DAY)
+    assert {step["tool"]: (step["order_no"], step["region"]) for step in plan.steps()} == {
+        "receivables": ("E1", None), "margin": (None, "华东"),
+    }
+    bad = model.model_copy(update={"intents": [IntentClause(tool="margin", quote="E1 的回款")]})
+    denied = authorize_plan(ACTOR, form, bad, DAY)
+    assert denied.route.tools == ["receivables"]
+
+
+@pytest.mark.parametrize(("query", "period", "reference"), [
+    ("E1 本月比上月的毛利", "2026-12-01", "2026-11-01"),
+    ("E1 上月比本月的毛利", "2026-11-01", "2026-12-01"),
+])
+def test_month_comparison_respects_explicit_order(query: str, period: str, reference: str):
+    form = ExploreInput(question=query)
+    plan = authorize_plan(ACTOR, form, local_route(query, None), DAY)
+    [step] = plan.steps()
+    assert step["period"] == period and step["comparison_period"] == reference
+
+
+def test_mixed_evidence_preserves_all_tools_and_exact_clause_boxes():
+    from app.modules.exploration.documents import anchors_for
+    from app.modules.exploration.reads import balance_evidence
+    from app.modules.knowledge.qa_material import Source
+    from app.modules.knowledge.review_types import RecognitionPage
+
+    raw = Source(1, (0.0, 0.0, 1.0, 0.8), "质保期限一年。\n违约金按日计收。\n付款节点另见合同。")
+    page = RecognitionPage.model_validate({"page_no": 1, "source": "ELECTRONIC", "lines": [
+        {"page_no": 1, "confidence": 1.0, "text": "质保期限一年。", "bbox": [0, 0, 1, 0.2]},
+        {"page_no": 1, "confidence": 1.0, "text": "违约金按日计收。", "bbox": [0, 0.3, 1, 0.4]},
+        {"page_no": 1, "confidence": 1.0, "text": "付款节点另见合同。", "bbox": [0, 0.6, 1, 0.8]},
+    ]})
+    [witness] = anchors_for([raw], {1: page}, {"违约金"})
+    assert witness.excerpt == "违约金按日计收。" and witness.bbox == (0, 0.3, 1, 0.4)
+    receipts = [{"source": "contracts", "record_id": index} for index in range(16)]
+    other = [
+        [{"source": "sales_order", "record_id": "delivery"}],
+        [{"source": "margin_aggregate", "record_id": "current"}, {"source": "margin_aggregate", "record_id": "previous"}],
+        [{"source": "document", "record_id": "legal-clause"}],
+    ]
+    result = balance_evidence([receipts, *other])
+    assert len(result) == 15
+    assert {item["record_id"] for group in other for item in group} <= {item["record_id"] for item in result}
+
+
 def test_independent_scoring_requires_physical_lines_and_named_slots():
     from tests.test_spec07_exploration_golden import (
         decode_reply,
         formal_anchor,
         narrative_matches,
+        numeric_equal,
         valid_business_sources,
     )
 
@@ -129,6 +207,58 @@ def test_independent_scoring_requires_physical_lines_and_named_slots():
     units = {"paid_amount": "元", "outstanding_amount": "元"}
     assert narrative_matches(values, units, "已收 20 元；未收 30 元")
     assert not narrative_matches(values, units, "已收 30 元；未收 20 元")
+    assert not numeric_equal("margin_rate", "0.1", "1E+999999", phase1=False)
+    margin = source | {"source": "raw_sales_orders", "field": "sales_order_no"}
+    scope = {"tool": "margin", "region": "华东", "basis": "invoice", "policy_version": 1}
+    sample = {"executed": [scope], "business_sources": [margin]}
+    assert not valid_business_sources(sample, {"region": "华东"}, {"margin"}, origins)
+    aggregate = {"source": "margin_aggregate", "field": "authorized_query", "record_id": "witness",
+                 "query": {"region": "华东", "basis": "invoice"}, "policy_version": 1, "orders": 1}
+    assert valid_business_sources(sample | {"business_sources": [margin, aggregate]}, {"region": "华东"}, {"margin"}, origins)
     for key, data in (("evidence", [None]), ("metrics", [{}]), ("plan", {})):
         with pytest.raises(ValueError):
             decode_reply({key: data}, {}, docs, "finance")
+
+
+def test_read_deadline_does_not_release_data_after_checkout_delay():
+    from threading import Event
+    from time import perf_counter
+    from types import SimpleNamespace
+    from typing import cast
+
+    from anyio import run, sleep
+    from fastapi import Request
+
+    from app.modules.exploration.authority import read_operation
+
+    released, closed, called = Event(), Event(), Event()
+
+    class DelayedSession:
+        def __init__(self):
+            self.info = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_error):
+            closed.set()
+
+        def connection(self):
+            assert released.wait(3)
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"), closed=True)
+
+    request = cast(Request, SimpleNamespace(app=SimpleNamespace(
+        state=SimpleNamespace(session_factory=DelayedSession, sqlite_session_lock=None),
+    )))
+
+    async def probe():
+        with pytest.raises(TimeoutError):
+            await read_operation(request, perf_counter() + 0.1, lambda _db: called.set())
+        released.set()
+        for _ in range(50):
+            if closed.is_set():
+                break
+            await sleep(0.01)
+        assert closed.is_set() and not called.is_set()
+
+    run(probe)

@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 from importlib import import_module
 from json import dumps, loads
 from os import getenv
@@ -422,15 +422,15 @@ def numeric_equal(key: str, wanted, actual, *, phase1: bool) -> bool:
         return wanted is actual
     try:
         known, observed = Decimal(wanted), Decimal(actual)
-    except (InvalidOperation, TypeError):
+        if not (known.is_finite() and observed.is_finite()):
+            return False
+        if key == "margin_rate":
+            if phase1:
+                known /= 100
+            return observed.quantize(Decimal("0.0001")) == known.quantize(Decimal("0.0001"))
+        return observed == known
+    except (DecimalException, TypeError, ValueError):
         return False
-    if not (known.is_finite() and observed.is_finite()):
-        return False
-    if key == "margin_rate":
-        if phase1:
-            known /= 100
-        return observed.quantize(Decimal("0.0001")) == known.quantize(Decimal("0.0001"))
-    return observed == known
 
 
 def check_parameters(row: JsonObject, target: dict, status: str) -> bool:
@@ -477,6 +477,8 @@ def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origi
         and (not target.get("region") or regions.get(target["region"]) == region)
     }
     proven = set()
+    aggregate_periods = set()
+    margin = next((step for step in row.get("executed", []) if step["tool"] == "margin"), {})
     for item in sources:
         kind, field = item["source"], item.get("field")
         if kind in {"contracts", "sales_order", "raw_contracts", "raw_sales_orders"}:
@@ -496,10 +498,15 @@ def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origi
             query = item.get("query")
             if not isinstance(query, dict) or field != "authorized_query" or not item.get("record_id"):
                 return False
-            scope = next((step for step in row["executed"] if step["tool"] == "margin"), {})
-            if (any(query.get(key) != scope.get(key) for key in ("order_no", "region", "basis", "include_expedite", "period"))
-                    or item.get("policy_version") != scope.get("policy_version") or item.get("orders") != len(allowed)):
+            expected_periods = {margin.get("period")}
+            if margin.get("comparison_period") is not None:
+                expected_periods.add(margin["comparison_period"])
+            period = query.get("period")
+            if (any(query.get(key) != margin.get(key) for key in ("order_no", "region", "basis", "include_expedite"))
+                    or not isinstance(period, (str, type(None))) or period not in expected_periods
+                    or item.get("policy_version") != margin.get("policy_version") or item.get("orders") != len(allowed)):
                 return False
+            aggregate_periods.add(period)
         elif kind in {"margin_cost", "margin_order_basis", "margin_red_basis", "margin_snapshot"}:
             identity = item.get("record_id")
             required = {
@@ -512,7 +519,10 @@ def valid_business_sources(row: JsonObject, target: dict, tools: set[str], origi
                 return False
         else:
             return False
-    return relevant <= proven
+    required_aggregates = {margin.get("period")} if "margin" in relevant and not target.get("order_no") else set()
+    if "margin" in relevant and margin.get("comparison_period") is not None:
+        required_aggregates.update((margin.get("period"), margin["comparison_period"]))
+    return relevant <= proven and required_aggregates <= aggregate_periods
 
 
 NARRATIVE_SLOTS = {

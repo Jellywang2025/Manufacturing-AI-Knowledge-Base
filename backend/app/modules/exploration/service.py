@@ -190,8 +190,8 @@ class Exploration:
             try:
                 result = margin.query(db, context, probe)
             except HTTPException as error:
-                if error.status_code == 404:
-                    raise HTTPException(404, "未找到当前授权的销售订单") from None
+                if error.status_code in {403, 404}:
+                    return plan.without("margin")
                 raise
         return margin_plan(plan, result)
 
@@ -216,7 +216,7 @@ class Exploration:
             return {"plan": [], "limitations": ["当前权限不能查证所问范围。"], "follow_up": None}
         return {
             "plan": list(plan.steps()),
-            "limitations": [limitation] if limitation else [],
+            "limitations": [*plan.limitations, *([limitation] if limitation else [])],
             "follow_up": self.remember(context, form, plan, verified=False) if plan.route.tools else None,
             "guidance": None if plan.route.tools else {
                 "type": "data_gap", "label": "前往登记 Data Gap",
@@ -303,7 +303,7 @@ class Exploration:
             with self.factory() as db, statement_budget(db, deadline):
                 self.check(db, context, recheck, MARGIN_READ)
             with read_session(self.factory, deadline) as db:
-                return margin_stamp(db, context.selected_workspace()), margin.query(db, context, form)
+                return margin_stamp(db, context, form), margin.query(db, context, form)
 
         try:
             with anyio.fail_after(left(deadline)):
@@ -343,7 +343,7 @@ class Exploration:
         self, db: Session, current: PermissionContext, stamp: tuple[int | None, ...] | None,
         reads: list[tuple[MarginQuery, MarginResult]],
     ) -> None:
-        if stamp is not None and stamp != margin_stamp(db, current.selected_workspace()):
+        if stamp is not None and reads and stamp != margin_stamp(db, current, reads[0][0]):
             raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
         if db.get_bind().dialect.name == "sqlite":
             for query, result in reads:
@@ -393,6 +393,8 @@ class Exploration:
                 raise HTTPException(409, "提案预览对应的原单已变化，请重新查证")
         self.check(db, context, recheck, permission)
         left(deadline)
+        for tool in result.denied_tools:
+            plan = plan.without(tool)
         follow_up = None
         if (
             not plan.restricted and not result.restricted and plan.route.tools

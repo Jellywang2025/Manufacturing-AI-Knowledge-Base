@@ -46,6 +46,7 @@ export type Asset = {
   id: number; kind: 'guide' | 'monitor'; title: string; status: string; version: number;
   guide_id: number | null; created_at: string; updated_at: string;
   next_run_at?: string | null; last_run_at?: string | null; last_run_status?: string | null;
+  authorization_expires_at?: string | null;
 };
 export type Entry = {
   id: number; version: number; status: string; at: string;

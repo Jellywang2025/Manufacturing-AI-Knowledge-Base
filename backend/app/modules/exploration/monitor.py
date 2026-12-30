@@ -1,6 +1,7 @@
 """监控授权以保存时的岗位和行域为上限。查证和记录同一当前许可。"""
 
 from datetime import datetime
+from time import perf_counter
 from typing import cast
 
 from fastapi import HTTPException
@@ -11,6 +12,7 @@ from app.modules.exploration.models import ExplorationAsset, MonitorObservation
 from app.modules.exploration.planning import READ, SAVE
 from app.modules.exploration.reads import METRICS
 from app.modules.system.audit import audit
+from app.modules.system.models import utc_now
 from app.spec07_ports import JsonObject
 from app.web_authority import WebAuthority
 
@@ -43,8 +45,30 @@ def require_monitor_access(row: ExplorationAsset, current: PermissionContext) ->
         raise HTTPException(403, "当前授权无法沿用此监控路径，请重新查证并保存")
 
 
-def monitor_actor(db: Session, row: ExplorationAsset) -> PermissionContext:
+def authorization_expiry(row: ExplorationAsset) -> datetime | None:
+    stored = row.path.get("authorization_expires_at")
+    if not isinstance(stored, str):
+        return None
+    try:
+        expires_at = datetime.fromisoformat(stored)
+    except ValueError:
+        return None
+    return expires_at if expires_at.utcoffset() is not None else None
+
+
+def authority_deadline(row: ExplorationAsset, deadline: float, *, at: datetime | None = None) -> float:
+    expires_at = authorization_expiry(row)
+    now = max(utc_now(), at) if at is not None else utc_now()
+    if row.last_run_status == AUTH_REQUIRED or expires_at is None or expires_at <= now:
+        raise HTTPException(403, "监控授权已到期或收回，请重新授权")
+    return min(deadline, perf_counter() + (expires_at - now).total_seconds())
+
+
+def monitor_actor(db: Session, row: ExplorationAsset, *, at: datetime | None = None) -> PermissionContext:
+    authority_deadline(row, float("inf"), at=at)
     authority = WebAuthority.model_validate(row.path.get("authority"))
+    if authority.session_id is None:
+        raise HTTPException(403, "监控授权缺少原登录会话，请重新授权")
     current = authority.recheck(db)
     require_monitor_access(row, current)
     return current

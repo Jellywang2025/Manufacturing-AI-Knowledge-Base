@@ -98,6 +98,11 @@ export function SavedExplorations({ api, workspace, revision, onRun }: {
           {new Date(item.last_run_at).toLocaleString('zh-CN')}</time>
           {item.last_run_status && ' · ' + (observations[item.last_run_status] ?? item.last_run_status)}
         </span>}
+        {item.kind === 'monitor' && item.authorization_expires_at && <span>
+          授权截止 <time dateTime={item.authorization_expires_at}>
+            {new Date(item.authorization_expires_at).toLocaleString('zh-CN')}
+          </time>
+        </span>}
         <div className="knowledge-actions">
           {item.kind === 'monitor' && <>
             {item.status === 'active' && <Button disabled={pending !== undefined} onClick={() => run(item.id)}>
@@ -169,7 +174,7 @@ function AssetForm({ api, row, close, changed }: {
         onChange={(event) => setTitle(event.target.value)} /></Field>
       <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> 启用</label>
       <label><input type="checkbox" checked={reauthorize}
-        onChange={(event) => setReauthorize(event.target.checked)} /> 用当前会话重新授权定期查证</label>
+        onChange={(event) => setReauthorize(event.target.checked)} /> 用当前会话重新授权，最长到本次登录过期</label>
       {error && <Feedback error={error} />}
       <Button variant="primary" type="submit" disabled={!dirty || !title.trim() || pending}>保存</Button>
     </form>
