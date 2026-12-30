@@ -203,7 +203,7 @@ def logout(
         raise HTTPException(
             401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"}
         ) from None
-    service.logout(db, user, workspace, session)
+    service.logout(db, user, workspace, session, revoke_delegations=request.app.state.revoke_session_delegations)
 
 
 @auth.post("/change-password", status_code=204)

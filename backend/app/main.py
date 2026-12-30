@@ -26,6 +26,7 @@ from app.modules.analytics.router_playbook import PERMISSIONS as PLAYBOOK_PERMIS
 from app.modules.analytics.router_playbook import router as playbook_router
 from app.modules.analytics.schemas import PERMISSIONS as ANALYTICS_PERMISSIONS
 from app.modules.exploration import assembly as exploration
+from app.modules.exploration.monitor import revoke_session
 from app.modules.external_actions import assembly as external_actions
 from app.modules.fde_checklist.router import router as checklist_router
 from app.modules.fde_checklist.service import clone_otc_template
@@ -194,6 +195,7 @@ def create_app(
     app.state.storage_provider = storage
     app.state.ocr_provider = OfflineOcr(settings.ocr_python, settings.ocr_models_dir)
     app.state.workspace_created_hooks = (clone_otc_template, *workspace_created_hooks)
+    app.state.revoke_session_delegations = revoke_session
     app.state.audit_actions = AuditActionRegistry(
         module_actions=(
             rule_assets.AUDIT_ACTIONS | harness.AUDIT_ACTIONS | im.AUDIT_ACTIONS
