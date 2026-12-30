@@ -8,7 +8,7 @@ import { useResource } from '../../lib/use-resource';
 import { decisionPath, riskLabels, statusLabels, type Action, type DecisionReceipt, type Proposal } from './api';
 import './harness.css';
 
-const actionLabels: Record<Action, string> = {
+const ruleActionLabels: Record<Action, string> = {
   approve: '批准', reject: '驳回重算', exception: '本单特批', transfer: '转交', snooze: '暂缓提醒',
 };
 
@@ -29,11 +29,18 @@ function isCurrent(card: Proposal, target: Selection) {
 }
 
 function Details({ values }: { values: Record<string, unknown> }) {
+  const names: Record<string, string> = {
+    order_no: '销售订单', amount: '金额（元）', reason: '拦截原因', actions: '待执行动作',
+    contract_no: '合同编号', action_label: '申请事项', source: '来源', record_id: '原始记录',
+    batch_id: '批次', mapping_version_id: '映射版本', scope: '执行范围', action: '动作',
+  };
   const visible = Object.entries(values).filter(([, value]) => typeof value === 'string'
-    || typeof value === 'number' || typeof value === 'boolean');
+    || typeof value === 'number' || typeof value === 'boolean'
+    || (Array.isArray(value) && value.every((entry) => typeof entry === 'string')));
   return <dl className="harness-details">
     {visible.map(([name, value]) => <div key={name}>
-      <dt>{name}</dt><dd>{typeof value === 'boolean' ? (value ? '是' : '否') : String(value)}</dd>
+      <dt>{names[name] ?? name}</dt>
+      <dd>{typeof value === 'boolean' ? (value ? '是' : '否') : Array.isArray(value) ? value.join('、') : String(value)}</dd>
     </div>)}
   </dl>;
 }
@@ -44,6 +51,8 @@ export function StopCard({ api, card, channel, onReceipt, onRefresh }: {
   const [selection, setSelection] = useState<Selection>();
   const dialog = selection && isCurrent(card, selection) ? selection : undefined;
   const action = dialog?.action;
+  const actionLabels = card.risk === 'receivable' || card.risk === 'commitment'
+    ? ruleActionLabels : { ...ruleActionLabels, reject: '驳回' };
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState<string>();
   const [blocked, setBlocked] = useState(false);

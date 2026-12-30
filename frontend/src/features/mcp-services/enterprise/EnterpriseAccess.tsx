@@ -9,6 +9,7 @@ import { auditPath, enterpriseSsePath, type AuditEvent } from '../api';
 export function EnterpriseAccess({ canManageTokens }: { canManageTokens: boolean }) {
   return <Panel title="接入企业服务">
     <p>请使用当前企业工作空间签发的企业受限令牌。调用按绑定员工或岗位的权限读取，令牌吊销后立即失效。</p>
+    <p>获授权员工可起草待拍板提案。责任人须核对原单并确认，外部客户端无法直接执行或批准。</p>
     {canManageTokens && <p>在<Link className="mcp-link" to={paths.organization}>组织与权限</Link>的「MCP 令牌」栏目签发或吊销令牌。</p>}
     <dl className="mcp-connection">
       <div><dt>内网 HTTP/SSE</dt><dd><code>{window.location.origin}{enterpriseSsePath}</code></dd>
@@ -25,6 +26,9 @@ const labels: Record<string, string> = {
   query_metrics: '经营指标',
   search_documents: '企业资料检索',
   analyze_otc: '场景归因',
+  explore_business: '经营查证',
+  query_margin: '授权订单毛利',
+  draft_stop: '起草待拍板提案',
   supplement_settlement: '补充结算依据',
   fde_checklist_update: '治理操作',
   unknown: '其他请求',

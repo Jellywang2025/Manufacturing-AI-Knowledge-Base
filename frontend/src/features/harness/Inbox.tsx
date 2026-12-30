@@ -8,7 +8,8 @@ import { errorMessage } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import { scopedBusinessLink } from '../analytics/playbook/analysis-target';
-import { inboxPath, inboxPermissions, riskLabels, statusLabels, type Activation, type AssetGate, type InboxItem, type InboxPageData } from './api';
+import { inboxPath, inboxPermissions, riskLabels, statusLabels, type Activation, type AssetGate, type InboxItem,
+  type InboxPageData, type Proposal } from './api';
 import { StopCard } from './StopCard';
 
 const kinds = {
@@ -162,11 +163,38 @@ export function InboxPage({ context }: { context: PageContext }) {
     || requested.length === 1 && requested[0] !== String(context.workspace.id)) {
     return <Alert type="warning" showIcon message="请选择可访问的企业工作空间" />;
   }
-  return <InboxWorkspace key={context.workspace.id} context={context} />;
+  const proposal = search.getAll('proposal');
+  if (proposal.length) {
+    if (proposal.length !== 1 || !/^[1-9]\d{0,9}$/.test(proposal[0]) || !context.allows('harness:read')) {
+      return <Alert type="warning" showIcon message="未找到可访问的提案" />;
+    }
+    return <LinkedProposal key={`${context.workspace.id}/${proposal[0]}`} api={context.api}
+      workspace={context.workspace.id} id={proposal[0]} />;
+  }
+  return <InboxWorkspace key={context.workspace.id} context={context} kind={search.get('kind')} />;
 }
 
-function InboxWorkspace({ context }: { context: PageContext }) {
-  const [filters, setFilters] = useState<Record<string, string>>({});
+function LinkedProposal({ api, workspace, id }: { api: Api; workspace: number; id: string }) {
+  const [revision, setRevision] = useState(0);
+  const [receipt, setReceipt] = useState<string>();
+  const refresh = () => setRevision((current) => current + 1);
+  const target = useResource<Proposal>(api, `/harness/proposals/${id}`, revision, false, true);
+  const card = target.value;
+  return <div className="harness-stack">
+    <a href={scopedBusinessLink('/business/inbox', new URLSearchParams(), workspace)}>查看全部待办</a>
+    {receipt && <Alert type="success" showIcon message={receipt} />}
+    {target.pending && <Spin aria-label="正在读取提案" />}
+    {target.error && <Alert type="error" showIcon message={target.error} action={<Button onClick={refresh}>重试</Button>} />}
+    {!target.error && card && card.workspace_id === workspace && String(card.proposal_id) === id &&
+      <StopCard key={`${card.version}/${card.fact_version}`} card={card} api={api} channel="web"
+        onRefresh={refresh} onReceipt={(message) => { setReceipt(message); refresh(); }} />}
+  </div>;
+}
+
+function InboxWorkspace({ context, kind }: { context: PageContext; kind: string | null }) {
+  const [filters, setFilters] = useState<Record<string, string>>(() => (
+    kind && Object.hasOwn(kinds, kind) ? { kind } : { kind: '' }
+  ));
   const [message, setMessage] = useState<{ ok: boolean; text: string }>();
   const [scanning, setScanning] = useState(false);
   const [reload, setReload] = useState(0);
@@ -193,7 +221,8 @@ function InboxWorkspace({ context }: { context: PageContext }) {
     </div>
     <div className="harness-filters">
       <label>搜索<Input.Search allowClear aria-label="搜索待办" onSearch={(value) => change('q', value.trim())} /></label>
-      <label>类型<Select allowClear aria-label="待办类型" options={Object.entries(kinds).map(([value, label]) => ({ value, label }))}
+      <label>类型<Select allowClear aria-label="待办类型" value={filters.kind || undefined}
+        options={Object.entries(kinds).map(([value, label]) => ({ value, label }))}
         onChange={(value) => change('kind', value)} /></label>
       {filters.kind === 'proposal' && <label>风险实例<Select allowClear aria-label="风险实例"
         options={Object.entries(riskLabels).map(([value, label]) => ({ value, label }))}
