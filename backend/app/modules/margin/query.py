@@ -6,6 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 from json import dumps
 from typing import Any
+from typing import cast as type_cast
 
 from fastapi import HTTPException
 from pydantic import JsonValue
@@ -14,12 +15,12 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.selectable import CTE
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, current_web_operation_condition
 from app.infra.raw_warehouse import _decode, _encode
 from app.modules.analytics.overview_service import business_date
 from app.modules.knowledge.contract_list_queries import prepare_sqlite
 from app.modules.margin.models import Cost, Policy, RevenueSource, Snapshot
-from app.modules.margin.schemas import READ, PolicyView
+from app.modules.margin.schemas import DECIDE, READ, PolicyView
 from app.modules.margin.sources import (
     MarginWarehouse,
     business_day,
@@ -35,15 +36,31 @@ from app.modules.margin.sources import (
     witnesses,
 )
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
-from app.spec07_ports import JsonObject, MarginQuery, MarginResult, MarginRow
+from app.modules.system.models import DataScope
+from app.spec07_ports import JsonObject, MarginQuery, MarginResult, MarginRow, Revenue
 from margin_domain_pack import COMPONENTS, MARGIN_COST_METRIC, MISSING_REASONS, REVENUE_LABELS
 from ontology_core.metric_evaluation import evaluate_metric
 from otc_domain_pack.mapping_schemas import Draft
 
 
+def company_finance(db: Session, actor: PermissionContext) -> bool:
+    return (
+        actor.credential_type == "web" and actor.data_scope == DataScope.ALL and actor.allows(DECIDE)
+        and bool(db.scalar(select(current_web_operation_condition(actor, DECIDE, all_company=True))))
+    )
+
+
 def get_policy(db: Session, workspace: int) -> PolicyView:
     stored = db.get(Policy, workspace, populate_existing=True)
     return PolicyView.model_validate(stored, from_attributes=True) if stored else PolicyView()
+
+
+def warehouse_context(workspace: int) -> PermissionContext:
+    """仅定位已信任后台任务的空间，零权限上下文不可返回业务行。"""
+    return PermissionContext(
+        workspace, None, False, (), None, frozenset(), DataScope.SELF_ONLY,
+        frozenset(), frozenset(), False, "web",
+    )
 
 
 @contextmanager
@@ -68,10 +85,16 @@ def warehouse(db: Session, context: PermissionContext) -> Iterator[MarginWarehou
         source.revenue_fields = {(row.basis, row.table_name): row.amount_field for row in registered}
         source.red_references = {row.table_name: row.red_reference_field for row in registered
                                  if row.basis == "invoice" and row.red_reference_field}
-        source.approval_revision = sha256(dumps([
-            (row.basis, row.table_name, row.amount_field, row.red_reference_field, row.revision)
-            for row in sorted(registered, key=lambda value: (value.basis, value.table_name))
-        ]).encode()).hexdigest()
+        source.approvals = {
+            (row.basis, row.table_name): {
+                "mapping_id": row.mapping_id, "basis": row.basis, "table_name": row.table_name,
+                "amount_field": row.amount_field, "red_reference_field": row.red_reference_field,
+                "revision": row.revision, "signed_by": row.actor_id, "reference": row.reference,
+            } for row in registered
+        }
+        ordered = sorted(source.approvals.items())
+        source.approval_revision = sha256(dumps(ordered).encode()).hexdigest()
+        source.invoice_revision = sha256(dumps([value for key, value in ordered if key[0] == "invoice"]).encode()).hexdigest()
         yield source
 
 
@@ -105,13 +128,14 @@ def report_rows(
     )
     base = original.outerjoin(Cost, condition)
     period = query.period.replace(day=1) if query.period else None
-    closed = period is not None and period != business_date().replace(day=1)
+    closed = period is not None and period < business_date().replace(day=1)
     selected = original.c.contract_amount
     source_count, source_witness = original.c.order_rows, original.c.order_witness
     red_witness: Any = null()
     red_linked: Any = literal(True)
     invoice_table = invoices(source)
-    bills = ordered_invoices(source, original, invoice_table) if invoice_table is not None else None
+    cutoff = period.replace(day=monthrange(period.year, period.month)[1]) if period else end
+    bills = ordered_invoices(source, original, invoice_table, cutoff=cutoff) if invoice_table is not None else None
     if bills is not None:
         red = red_totals(source, bills)
         base = base.outerjoin(red, red.c.number == original.c.number)
@@ -127,8 +151,8 @@ def report_rows(
     if period is not None:
         base = base.outerjoin(Snapshot, and_(
             Snapshot.workspace_id == workspace, Snapshot.order_no == original.c.number,
-            Snapshot.period == period, Snapshot.source_batch == original.c.batch,
-            Snapshot.source_position == original.c.position,
+            Snapshot.period == period, Snapshot.contract_key == original.c.contract,
+            original.c.coherent == 1,
         ))
         archived = Snapshot.order_no.is_not(None)
     else:
@@ -151,9 +175,16 @@ def report_rows(
     valid = and_(original.c.coherent == 1, revenue_amt.is_not(None), cost.is_not(None), func.coalesce(aligned, false()))
     margin = case((valid, revenue_amt - cost - (expedite if include else 0) - discount), else_=null())
     facts = select(
-        original.c.number, original.c.contract, original.c.origin, original.c.batch,
-        original.c.position, original.c.raw_no, original.c.contract_batch, original.c.contract_position,
-        original.c.contract_origin, original.c.contract_witness, original.c.order_witness, original.c.coherent,
+        original.c.number, original.c.contract,
+        case((archived, literal("margin_snapshot")), else_=original.c.origin).label("origin"),
+        (case((archived, Snapshot.source_batch), else_=original.c.batch) if period else original.c.batch).label("batch"),
+        (case((archived, Snapshot.source_position), else_=original.c.position) if period else original.c.position).label("position"),
+        case((archived, original.c.number), else_=original.c.raw_no).label("raw_no"),
+        original.c.contract_batch, original.c.contract_position,
+        original.c.contract_origin, choose(original.c.contract_witness, Snapshot.witness).label("contract_witness"),
+        choose(original.c.order_witness, Snapshot.witness).label("order_witness"),
+        original.c.coherent,
+        (Snapshot.witness if period is not None else null()).label("archive_witness"),
         original.c.signed_on, region.label("region"), archived.label("archived"),
         revenue_amt.label("revenue"),
         case((archived, 0), else_=source_count).label("source_count"),
@@ -162,7 +193,7 @@ def report_rows(
         cost.label("cost"), expedite.label("expedite"), freight.label("freight"), discount.label("discount"),
         func.coalesce(aligned, false()).label("aligned"),
         func.nullif(choose(Cost.evidence, Snapshot.evidence), "").label("basis_note"),
-        func.coalesce(Cost.version, 0).label("revision"),
+        case((archived, 0), else_=func.coalesce(Cost.version, 0)).label("revision"),
         Cost.proposal_id, Cost.evaluated_fact, margin.label("profit"),
         (cast(margin, Numeric(38, 14)) / func.nullif(cast(revenue_amt, Numeric(38, 14)), 0)).label("rank_rate"),
     ).select_from(base)
@@ -178,9 +209,9 @@ def report_rows(
     if query.region:
         facts = facts.where(region == query.region)
     if basis == "contract" and start:
-        facts = facts.where(func.concat(ordered_day, "") >= start.isoformat())
+        facts = facts.where(archived | (func.concat(ordered_day, "") >= start.isoformat()))
     if basis == "contract" and end:
-        facts = facts.where(func.concat(ordered_day, "") <= end.isoformat())
+        facts = facts.where(archived | (func.concat(ordered_day, "") <= end.isoformat()))
     if basis != "contract" and (start or end):
         facts = facts.where(archived | (source_count > 0))
     return facts.cte()
@@ -203,7 +234,7 @@ def row_view(
         reasons.append("销售订单、明细或合同归属有歧义")
     if query.period and not item["archived"] and query.period.replace(day=1) != business_date().replace(day=1):
         reasons.append("该月缺少已封存毛利依据")
-    version_fields = (
+    version_fields = (item["archive_witness"], policy.version, basis, include) if item["archived"] else (
         mapping_id, policy.version, approval_revision, item["order_witness"], item["contract_witness"],
         item["contract_position"], item["revision"], basis, include, item["revenue"],
         item["source_witness"], item["red_witness"], item["source_count"], item["cost"], item["expedite"],
@@ -212,19 +243,22 @@ def row_view(
     )
     revision = sha256(dumps(version_fields, default=str).encode()).hexdigest()
     revenue, profit = optional_money(item["revenue"]), optional_money(item["profit"])
+    identifier = f"{number}@{query.period:%Y-%m}" if item["archived"] and query.period else number
     evidence = [
-        anchor(item["origin"], str(_decode(item["raw_no"])), "sales_order_no",
+        anchor(item["origin"], identifier if item["archived"] else str(_decode(item["raw_no"])), "sales_order_no",
                batch=item["batch"], position=item["position"]),
     ]
-    if item["contract_origin"]:
+    if not item["archived"] and item["contract_origin"]:
         evidence.append(anchor(item["contract_origin"], str(_decode(item["contract"])), "contract_no",
                                batch=item["contract_batch"], position=item["contract_position"]))
     if item["red_witness"]:
         evidence.append(anchor("margin_red_basis", number, "red_aligned", witness=item["red_witness"],
                                originals_matched=bool(item["red_linked"])))
+    if item["archived"]:
+        evidence.append(anchor("margin_snapshot", identifier, basis, period=query.period.isoformat() if query.period else None,
+                               witness=item["archive_witness"], fact_version=revision))
     if item["basis_note"]:
         origin = "margin_snapshot" if item["archived"] else "margin_cost"
-        identifier = f"{number}@{query.period:%Y-%m}" if item["archived"] and query.period else number
         evidence += [anchor(origin, identifier, key, reference=item["basis_note"]) for key in (
             "cost", "expedite", "freight", "discount", "red_aligned",
         )]
@@ -307,8 +341,10 @@ def read_page(
             month = value.replace(day=1) - timedelta(days=1)
             return month.replace(day=min(value.day, monthrange(month.year, month.month)[1]))
 
+        # 已验证比较区间覆盖完整自然月。两期各按自己的自然月截止。
         then = read_page(db, source, original, past, policy, search=search, status=status,
-                         start=previous_day(start), end=previous_day(end))
+                         start=previous_day(start), end=previous.replace(day=monthrange(previous.year, previous.month)[1])
+                         if end and end.year == month.year and end.month == month.month else previous_day(end))
         breakdown.extend((
             measure("margin_change", total_margin - then.margin
                     if total_margin is not None and then.margin is not None else None),
@@ -386,6 +422,15 @@ def get_result(
         raise HTTPException(409, "毛利裁决已变化，请刷新后重算")
     if query.metric == "margin_change" and query.period is None:
         query = query.model_copy(update={"period": business_date().replace(day=1)})
+    if end is not None and start is not None and end < start:
+        raise HTTPException(422, "结束日期须在开始日期之后")
+    if query.period:
+        month = query.period.replace(day=1)
+        last = month.replace(day=monthrange(month.year, month.month)[1])
+        if (month < business_date().replace(day=1) or query.metric == "margin_change") and (
+            (start is not None and start > month) or (end is not None and end < last)
+        ):
+            raise HTTPException(422, "封存月份只支持完整自然月，请移除月内日期筛选或改查整月")
     with warehouse(db, context) as source:
         original = orders(source, permission, number=query.order_no) if source is not None else None
         if source is not None and original is not None:
@@ -406,47 +451,122 @@ def one(db: Session, context: PermissionContext, number: str, *, permission: str
     return result.items[0]
 
 
+def fiscal_approval(
+    source: MarginWarehouse, basis: Revenue, origin: str, *, private: bool,
+) -> JsonObject | None:
+    signed = source.approvals.get((basis, origin))
+    if signed is None:
+        return None
+    return {key: value for key, value in signed.items() if private or key not in {"signed_by", "reference"}}
+
+
+def ledger_anchor(
+    source: MarginWarehouse, row: RowMapping, basis: Revenue, *, red: bool = False, private: bool = False,
+) -> JsonObject:
+    approved = fiscal_approval(source, basis, row["origin"], private=private)
+    point = anchor(
+        row["origin"], str(_decode(row["entry"]) or "票据编号待核"),
+        str(approved["amount_field"]) if approved else basis, batch=row["batch"], position=row["position"],
+        value=str(money(row["cents"])) if row["cents"] is not None else None,
+        business_date=str(row["business_day"]) if row["business_day"] is not None else None, approval=approved,
+    )
+    if red:
+        blue = row["original_origin"]
+        point.update({
+            "original_matched": row["red_linked"] == 1,
+            "original": None if blue is None else anchor(
+                blue, str(_decode(row["original_entry"])), "invoice_no",
+                batch=row["original_batch"], position=row["original_position"], value=str(money(row["original_cents"])),
+                business_date=str(row["original_day"]), approval=fiscal_approval(source, "invoice", blue, private=private),
+            ),
+        })
+    if basis == "received":
+        point["invoice"] = anchor(
+            row["invoice_origin"], str(_decode(row["invoice"])), "invoice_no",
+            batch=row["invoice_batch"], position=row["invoice_position"],
+        )
+    return point
+
+
 def evidence_page(
     db: Session, context: PermissionContext, query: MarginQuery, fact_version: str,
-    *, start: date | None = None, end: date | None = None,
+    *, start: date | None = None, end: date | None = None, kind: str = "income",
 ) -> JsonObject:
     one_query = query.model_copy(update={"limit": 1, "offset": 0})
     result = get_result(db, context, one_query, start=start, end=end)
     if not result.items or result.items[0].fact_version != fact_version:
         raise HTTPException(409, "毛利依据已变，请重新查询")
     item = result.items[0]
-    static: list[JsonValue] = [point for point in item.evidence if point["source"] == "margin_snapshot"]
-    entries: list[JsonObject] = []
-    if static:
-        return {"items": static[query.offset:query.offset + query.limit], "total": len(static),
-                "limit": query.limit, "offset": query.offset}
+    private = company_finance(db, context)
+    if query.period and any(point["source"] == "margin_snapshot" for point in item.evidence):
+        return frozen_evidence(db, context, query, item, kind=kind, private=private)
     with warehouse(db, context) as source:
         root = orders(source, READ, number=query.order_no) if source is not None else None
         if source is not None and root is not None:
-            if item.basis == "contract":
+            raw = invoices(source)
+            period = query.period
+            cutoff = period.replace(day=monthrange(period.year, period.month)[1]) if period else end
+            bills = ordered_invoices(source, root, raw, cutoff=cutoff) if raw is not None else None
+            if kind == "red":
+                ledger = bills
+            elif item.basis == "contract":
                 ledger = order_entries(source, root)
             else:
-                raw = invoices(source)
-                bills = ordered_invoices(source, root, raw) if raw is not None else None
                 ledger = bills if item.basis == "invoice" else payments(source, bills) if bills is not None else None
             if ledger is not None:
-                if item.basis != "contract":
+                if kind == "income" and item.basis != "contract":
                     period = query.period.replace(day=1) if query.period else None
                     ledger = period_rows(source, ledger, period, start=start, end=end)
-                fields = select(ledger.c.origin, ledger.c.entry, ledger.c.batch, ledger.c.position,
-                                ledger.c.cents, ledger.c.posted_on).where(ledger.c.usable == 1).subquery()
+                allowed = ledger.c.credit == 1 if kind == "red" else ledger.c.usable == 1
+                if kind == "red":
+                    allowed = and_(allowed, ledger.c.visible == 1, ledger.c.copies == 1)
+                fields = select(
+                    ledger, business_day(source, ledger.c.posted_on).label("business_day"),
+                ).where(allowed).subquery()
                 total = db.scalar(select(func.count()).select_from(fields)) or 0
                 page = select(fields).order_by(fields.c.origin, fields.c.batch, fields.c.position, fields.c.entry)
-                entries = [
-                    anchor(row.origin, str(_decode(row.entry)),
-                           source.revenue_fields.get((item.basis, row.origin)) or item.basis, batch=row.batch,
-                           position=row.position, value=str(money(row.cents)) if row.cents is not None else None,
-                           business_date=row.posted_on)
-                    for row in db.execute(page.offset(query.offset).limit(query.limit))
-                ]
-                # READ COMMITTED 下分页解析期间到仓的流水必须使旧凭据失效。
+                rows = db.execute(page.offset(query.offset).limit(query.limit)).mappings().all()
                 newest = get_result(db, context, one_query, start=start, end=end)
                 if not newest.items or newest.items[0].fact_version != fact_version:
                     raise HTTPException(409, "毛利依据已变，请重新查询")
-                return {"items": [*entries], "total": total, "limit": query.limit, "offset": query.offset}
-    return {"items": [*entries], "total": 0, "limit": query.limit, "offset": query.offset}
+                private = private and company_finance(db, context)
+                entries = [ledger_anchor(source, row, "invoice" if kind == "red" else item.basis,
+                                         red=kind == "red", private=private) for row in rows]
+                return {"items": type_cast(list[JsonValue], entries), "total": total,
+                        "limit": query.limit, "offset": query.offset}
+    return {"items": [], "total": 0, "limit": query.limit, "offset": query.offset}
+
+
+def published_point(value: JsonValue, *, private: bool) -> JsonValue:
+    if private or not isinstance(value, dict):
+        return value
+    return {key: published_point(field, private=False) for key, field in value.items()
+            if key not in {"signed_by", "reference"}}
+
+
+def frozen_evidence(
+    db: Session, context: PermissionContext, query: MarginQuery, item: MarginRow, *, kind: str, private: bool,
+) -> JsonObject:
+    assert query.period is not None
+    with warehouse(db, context) as source:
+        root = orders(source, READ, number=query.order_no) if source is not None else None
+        if root is None:
+            raise HTTPException(404, "没有找到可见封存依据")
+        row = db.scalar(select(Snapshot).join(root, root.c.number == Snapshot.order_no).where(
+            Snapshot.workspace_id == context.selected_workspace(), Snapshot.order_no == query.order_no,
+            Snapshot.period == query.period.replace(day=1), Snapshot.contract_key == root.c.contract, root.c.coherent == 1,
+        ))
+    proof = next((point.get("witness") for point in item.evidence if point["source"] == "margin_snapshot"
+                  and "witness" in point), None)
+    if row is None or row.witness != proof:
+        raise HTTPException(409, "封存依据已变化，请重新查询")
+    private = private and company_finance(db, context)
+    entries = row.evidence_rows.get("red" if kind == "red" else item.basis, [])
+    assert isinstance(entries, list)
+    selected = type_cast(list[JsonValue], [published_point(value, private=private) for value in entries])
+    if kind == "income":
+        selected.append(anchor("margin_snapshot", f"{row.order_no}@{row.period:%Y-%m}", "seal",
+                               witness=row.witness, sealed_at=row.sealed_at.isoformat(),
+                               signer_id=row.signer_id if private else None, reference=row.evidence if private else None))
+    return {"items": selected[query.offset:query.offset + query.limit], "total": len(selected),
+            "limit": query.limit, "offset": query.offset}

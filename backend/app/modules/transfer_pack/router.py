@@ -13,6 +13,7 @@ from app.modules.system.models import utc_now
 from app.modules.system.schemas import Id, Label
 from app.modules.system.service import audit
 from app.modules.transfer_pack.history_projection import title
+from app.modules.transfer_pack.local_review import bind_review, review_page
 from app.modules.transfer_pack.models import Transfer
 from app.modules.transfer_pack.schemas import (
     ApplyCommand,
@@ -21,6 +22,8 @@ from app.modules.transfer_pack.schemas import (
     HistoryDetail,
     Preview,
     Receipt,
+    ReviewBind,
+    ReviewSection,
 )
 from app.modules.transfer_pack.service import (
     MAX_BYTES,
@@ -129,6 +132,24 @@ def update_connector_binding(
     return result
 
 
+@router.get("/local-review")
+def list_review(context: WebContext, db: Database, limit: Limit = 20, offset: Offset = 0) -> JsonObject:
+    return review_page(db, context, limit=limit, offset=offset)
+
+
+@router.put("/local-review/{section}/{code}/binding")
+def bind_local_review(
+    section: ReviewSection, code: Label, form: ReviewBind, context: WebContext, db: Database,
+) -> JsonObject:
+    try:
+        item = bind_review(db, context, section, code, form.target_id)
+        db.commit()
+    except HTTPException as error:
+        deny(db, context, error.status_code)
+        raise
+    return item
+
+
 @router.get("/history")
 def history(
     context: WebContext, db: Database, q: Annotated[str | None, Query(max_length=120)] = None,
@@ -161,7 +182,7 @@ def history_detail(identifier: Id, context: WebContext, db: Database) -> History
 @router.get("/model-observation")
 def observe_models(context: WebContext, db: Database, request: Request):
     # 既有 SDK 观测为部署级。仅 FDE 可看分路汇总，不返回模型名称、端点或逐请求日志。
-    workspace_for(context)
+    workspace_for(WebAuthority.capture(context).recheck(db))
     cutoff = utc_now() - timedelta(days=7)
     kinds = {"chat": "chat", "chat_stream": "chat", "vision": "vision",
              "ocr": "vision", "embedding": "embedding"}

@@ -1,6 +1,7 @@
 """补充毛利公开出口、只读事务和十万单复用夹具。"""
 
 from collections.abc import Iterable
+from copy import deepcopy
 from datetime import date
 from decimal import Decimal
 from math import ceil
@@ -19,6 +20,7 @@ from app.modules.margin.models import Cost, RevenueSource
 from app.modules.margin.service import MarginStopSource
 from app.modules.margin.worker import execute as execute_margin
 from app.modules.margin.worker import schedule_assignee_changes
+from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.system.models import User, UserRole, utc_now
 from app.spec07_ports import MarginPort, MarginQuery
 from margin_domain_pack import COST_CODE, MARGIN_PACK
@@ -89,6 +91,21 @@ def test_form_can_confirm_credit_only_after_current_original_invoice_is_linked(h
     assert repaired.json()["status"] == "valid"
     scoped = huaxing.client.post(QUERY, headers=clerk, json={"order_no": EXPEDITE, "basis": "invoice"}).json()
     assert Decimal(scoped["items"][0]["revenue"]) == Decimal(299000)
+    evidence = huaxing.client.get(row_path + "/evidence", headers=director, params={
+        "fact_version": repaired.json()["fact_version"], "kind": "red",
+    })
+    assert_status(evidence, 200)
+    credit = evidence.json()["items"][0]
+    assert credit["record_id"] == "LINKED-CREDIT-71" and credit["value"] == "-1000.00"
+    assert credit["original"]["record_id"] == "HX-INV-AC03-2" and credit["original"]["value"] == "300000.00"
+    assert credit["position"] and credit["original"]["batch"] and credit["original"]["position"]
+    assert credit["approval"]["revision"] == 2 and credit["approval"]["reference"] == "原票字段财务核查"
+    public = huaxing.client.get(row_path + "/evidence", headers=clerk, params={
+        "fact_version": repaired.json()["fact_version"], "kind": "red",
+    }).json()
+    assert public["items"][0]["approval"]["revision"] == 2
+    assert "reference" not in public["items"][0]["approval"]
+
     add_invoice(huaxing, "NEW-UNLINKED-CREDIT-71", EXPEDITE, "HX-HT-CASH-A", "-20")
     assert huaxing.client.get(row_path, headers=clerk).json()["status"] == "missing_basis"
 
@@ -192,23 +209,72 @@ def test_mapped_order_lines_sum_once_until_a_line_key_is_duplicated(huaxing: Hua
 
 def test_closed_month_uses_its_attested_amount_after_late_posting(huaxing: Huaxing) -> None:
     director = huaxing.sign_in(DIRECTOR)
-    path = ORDERS + "/SO-001"
+    number = "AUDIT-SEALED-ORDER"
+    invoice = "AUDIT-SEALED-INVOICE"
+    contract = "HX-HT001"
+    path = ORDERS + "/" + number
     month = date.fromisoformat(huaxing.seed["business_date"]).replace(day=1)
     previous = date(month.year - (month.month == 1), (month.month - 2) % 12 + 1, 1)
+    owner = huaxing.account(CLERK)["user_id"]
+    with huaxing.sessions() as db:
+        department = db.get_one(User, owner).dept_id
+    land_sheet(huaxing.client, huaxing.admin, "sales_orders", [
+        "sales_order_no", "contract_no", "order_quantity", "order_amount", "owner_user_id", "department_id",
+    ], [(number, contract, 1, "1200000", owner, department)])
+    invoice_columns = ["invoice_no", "contract_no", "sales_order_no", "invoice_date", "invoice_amount"]
+    land_sheet(huaxing.client, huaxing.admin, "invoices", invoice_columns, [
+        (invoice, contract, number, previous.isoformat(), "750000"),
+    ])
+    land_sheet(huaxing.client, huaxing.admin, "payments", [
+        "payment_no", "invoice_no", "contract_no", "payment_date", "payment_amount",
+    ], [("AUDIT-SEALED-RECEIPT", invoice, contract, previous.isoformat(), "0")])
     current = huaxing.client.get(path, headers=director).json()
-    response = huaxing.client.post(path + "/snapshots", headers=director, json={
+    form = {
         "period": previous.isoformat(), "fact_version": current["fact_version"],
-        "contract": "1200000", "invoice": "750000", "received": "0", "cost": "500000",
+        "contract": None, "invoice": "750000", "received": "0", "cost": "500000",
         "expedite": "10000", "freight": "540", "discount": "40000", "red_aligned": True,
         "region": "华北", "evidence": "隔离月末财务对账表",
-    })
-    assert_status(response, 201)
-    query = {"order_no": "SO-001", "basis": "invoice", "period": previous.isoformat()}
+    }
+    assert_status(huaxing.client.post(path + "/snapshots", headers=director, json={**form, "invoice": "750001"}), 422)
+    assert_status(huaxing.client.post(path + "/snapshots", headers=director, json=form), 201)
+    query = {"order_no": number, "basis": "invoice", "period": previous.isoformat()}
     before = huaxing.client.post(QUERY, headers=director, json=query).json()["items"][0]
-    add_invoice(huaxing, "REPAIR-LATE-PAYMENT", "SO-001", "HX-HT001", "125000")
-    after = huaxing.client.post(QUERY, headers=director, json=query).json()["items"][0]
+    land_sheet(huaxing.client, huaxing.admin, "invoices", invoice_columns, [
+        ("REPAIR-LATE-PAYMENT", contract, number, previous.isoformat(), "125000"),
+    ])
+
+    replacement = land_sheet(huaxing.client, huaxing.admin, "audit_orders_reopened", [
+        "sales_order_no", "contract_no", "order_quantity", "order_amount", "owner_user_id", "department_id",
+    ], [(number, contract, 1, "1100000", owner, department)])
+    with huaxing.sessions.begin() as db:
+        mapping = db.scalar(select(MappingVersion).where(MappingVersion.workspace_id == huaxing.workspace)
+                            .order_by(MappingVersion.id.desc()).limit(1))
+        assert mapping is not None
+        mapping_id = mapping.id
+        draft = deepcopy(mapping.draft)
+        sale = next(binding for binding in draft["bindings"] if binding["object"] == "sales_orders")
+        previous_source = sale["source"]["table_name"]
+        sale["source"] = {"table_name": "raw_audit_orders_reopened", "batch_id": replacement}
+        for join in draft["joins"]:
+            for side in ("from_table", "to_table"):
+                if join[side] == previous_source:
+                    join[side] = "raw_audit_orders_reopened"
+        db.add(MappingVersion(workspace_id=mapping.workspace_id, created_by=mapping.created_by,
+                              draft=draft, yaml=mapping.yaml))
+    live = huaxing.client.get(path, headers=director)
+    assert_status(live, 200)
+    assert any(point.get("batch") == replacement for point in live.json()["evidence"])
+    response = huaxing.client.post(QUERY, headers=director, json=query)
+    assert_status(response, 200)
+    after = response.json()["items"][0]
     assert before == after
     assert Decimal(after["margin"]) == Decimal(200000)
+    evidence = huaxing.client.get(path + "/evidence", headers=director,
+                                  params={"basis": "invoice", "period": previous.isoformat(), "fact_version": after["fact_version"]})
+    assert_status(evidence, 200)
+    point = next(row for row in evidence.json()["items"] if row["record_id"] == invoice)
+    assert point["value"] == "750000.00" and point["batch"] and point["position"]
+    assert point["approval"]["mapping_id"] == mapping_id
 
 
 def test_stop_source_reselects_after_role_removal_and_hides_ambiguous_original(huaxing: Huaxing) -> None:

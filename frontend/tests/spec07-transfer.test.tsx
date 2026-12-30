@@ -8,7 +8,10 @@ import type { Api } from '../src/lib/api';
 test('迁厂预览使用文件并要求显式确认，应用后重取历史', async () => {
   const file = new File(['{"schema_version":1,"sections":{"roles":[]}}'], 'factory.json', { type: 'application/json' });
   const staged = { id: 8, version: 1, status: 'preview', conflicts: [],
-    changes: [{ section: 'roles', code: 'quality-reader', action: 'add' }] };
+    changes: [
+      { section: 'roles', code: 'quality-reader', action: 'add' },
+      { section: 'guides', code: 'guide-local-review', action: 'add', needs_local_review: true },
+    ] };
   const api = vi.fn(async (path: string, options?: { body?: object }) => {
     if (path.endsWith('/previews')) {
       expect(options?.body).toBeInstanceOf(FormData);
@@ -30,9 +33,11 @@ test('迁厂预览使用文件并要求显式确认，应用后重取历史', as
   await user.click(screen.getByRole('button', { name: '预览差异' }));
   const apply = await screen.findByRole('button', { name: '确认应用配置' });
   expect(apply).toBeDisabled();
+  expect(screen.getByText('待本地补齐')).toBeVisible();
   await user.click(screen.getByLabelText('我已核对目标工厂与配置差异'));
   await user.click(apply);
   expect(await screen.findByText('配置已应用')).toBeVisible();
+  expect(screen.getByText(/待补项目已加入本地复核/)).toBeVisible();
   expect(api.mock.calls.filter(([path]) => path.endsWith('/apply'))).toHaveLength(1);
   expect(api.mock.calls.filter(([path]) => path.includes('/history?')).length).toBeGreaterThan(1);
 });

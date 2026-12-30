@@ -41,10 +41,16 @@ class IndustryConfig(Input):
 class OntologyTemplate(ObjectDefinition):
     code: ObjectCode
     active: bool = True
+    needs_local_review: Literal[True] | None = None
+
+
+class MetricTemplate(MetricSpec):
+    needs_local_review: Literal[True] | None = None
 
 
 class RuleTemplate(NewAsset):
     code: Code
+    needs_local_review: Literal[True] | None = None
 
 
 class Milestone(Input):
@@ -54,6 +60,7 @@ class Milestone(Input):
     guide: Annotated[str, StringConstraints(strip_whitespace=True, max_length=10000)] = ""
     tool: ToolPath | None
     sort_order: int = Field(ge=0, le=2_147_483_647)
+    needs_local_review: Literal[True] | None = None
 
 
 class MarginPolicyTemplate(Input):
@@ -66,7 +73,7 @@ class MarginPolicyTemplate(Input):
 class Sections(Input):
     industry: IndustryConfig | None = None
     ontology: list[OntologyTemplate] | None = None
-    metrics: list[MetricSpec | MarginPolicyTemplate] | None = None
+    metrics: list[MetricTemplate | MarginPolicyTemplate] | None = None
     rules: list[RuleTemplate] | None = None
     guides: list[RuleTemplate] | None = None
     milestones: list[Milestone] | None = None
@@ -95,6 +102,13 @@ class ApplyCommand(Input):
     version: Id
 
 
+type ReviewSection = Literal["ontology", "metrics", "guides", "milestones"]
+
+
+class ReviewBind(Input):
+    target_id: Id
+
+
 class ConnectorBind(Input):
     target_code: Code
 
@@ -103,6 +117,7 @@ class Change(Input):
     section: Section
     code: str
     action: Literal["add", "conflict"]
+    needs_local_review: bool = False
 
 
 class Receipt(Input):

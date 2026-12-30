@@ -1,15 +1,18 @@
 from collections.abc import Mapping
 from datetime import date, timedelta
 
+from pydantic import JsonValue
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, background_web_context
 from app.modules.margin.models import Cost, RevenueSource, Snapshot
+from app.modules.margin.query import anchor
 from app.modules.margin.schemas import READ
 from app.modules.margin.service import original_one, refresh, update_origin
+from app.modules.margin.snapshots import book_digest
 from app.modules.ontology.facade import ontology_queries
 from app.modules.system.models import User
-from app.spec07_ports import StopPort
+from app.spec07_ports import JsonObject, StopPort
 
 
 def stage(
@@ -40,6 +43,7 @@ def stage(
         ("SO-002", "华南", 12_600_001, 900_000, 75_000, 900_000, False, "退货单已到，红字行与原票待核平"),
     )
     staged = {}
+    contract_keys = {}
     for number, region, cost, expedite, freight, discount, aligned, note in data:
         mapping, original = original_one(db, finance, number, READ)
         if original["batch"] != batches["hx_sales_orders"]:
@@ -50,16 +54,28 @@ def stage(
         update_origin(row, mapping, original)
         db.add(row)
         staged[number] = row
+        contract_keys[number] = original["contract"]
     urgent = staged["HX-SO-CASH-A"]
     period = today.replace(day=1)
     for expedite in (4_800_000, 300_000):
         period = (period - timedelta(days=1)).replace(day=1)
+        # 两本演示封存账是独立的合成账页，不修改当前 OTC 发票或收款台账。
+        book: JsonObject = {
+            basis: list[JsonValue]([anchor("margin_snapshot", f"{urgent.order_no}@{period:%Y-%m}/{basis}", "合成封存账分录",
+                           value=value, batch=urgent.source_batch, position=index,
+                           business_date=period.isoformat(), basis=basis)])
+            for index, (basis, value) in enumerate(
+                (("contract", "300000.00"), ("invoice", "300000.00"), ("received", "0.00")), start=1
+            )
+        }
         db.add(Snapshot(
             workspace_id=workspace, order_no=urgent.order_no, period=period, region=urgent.region,
             contract=30_000_000, invoice=30_000_000, received=0, cost=24_000_000, expedite=expedite,
             freight=913_527, discount=600_000, red_aligned=True,
             source_batch=urgent.source_batch, source_position=urgent.source_position,
             evidence=f"华东 {period:%Y-%m} 月末封存成本与加急费用明细",
+            contract_key=contract_keys[urgent.order_no], signer_id=users["finance-director"].id,
+            witness=book_digest({"book": book, "expedite": expedite}), evidence_rows=book,
         ))
     db.flush()
     stops: StopPort = db.info["spec07_stops"]

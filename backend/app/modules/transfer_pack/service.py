@@ -17,6 +17,7 @@ from app.modules.system.service import audit, lock_organization
 from app.modules.transfer_pack.configuration import (
     add_configuration,
     changes_for,
+    check_catalog_codes,
     configuration,
     encode,
     native_revision,
@@ -43,6 +44,7 @@ ACTIONS = {
     "transfer.export": "导出脱敏配置", "transfer.preview": "预览脱敏配置",
     "transfer.apply": "应用迁厂配置", "transfer.denied": "拒绝迁厂请求",
     "transfer.connector_bind": "绑定迁厂连接器字段模板",
+    "transfer.local_review_bound": "关联已就绪的本地配置",
 }
 
 
@@ -135,7 +137,7 @@ def create_export(
     actor = fresh(db, initial)
     try:
         package = Package(schema_version=1, sections=configuration(db, actor, set(command.sections), actions))
-    except (ValueError, ValidationError):
+    except (KeyError, ValueError, ValidationError):
         raise HTTPException(422, "存在无法投影的旧配置，请先在源厂核对所选配置段") from None
     row = Transfer(workspace_id=workspace, actor_id=actor.user_id, kind="export", status="exported",
                    version=1, package=snapshot(package), section_codes=sorted(package.sections.model_fields_set),
@@ -176,12 +178,14 @@ def create_preview(
 ) -> Preview:
     workspace = workspace_for(initial)
     package = parse_package(contents)
-    package = package.model_copy(update={"sections": portable(package.sections)})
     configuration_lock(db, workspace)
     actor = fresh(db, initial)
     try:
+        check_catalog_codes(package.sections)
+        if portable(package.sections) != package.sections:
+            raise HTTPException(422, "文件包含未核准的配置内容，请从源厂重新生成脱敏包")
         _, baseline, changes, conflicts, diff = target_plan(db, actor, package, actions)
-    except (ValueError, ValidationError):
+    except (KeyError, ValueError, ValidationError):
         raise HTTPException(422, "迁厂包配置或引用不可用") from None
     row = Transfer(workspace_id=workspace, actor_id=actor.user_id, kind="preview", status="preview",
                    version=1, package=snapshot(package), baseline=baseline,

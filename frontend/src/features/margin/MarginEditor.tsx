@@ -1,7 +1,7 @@
 import { ProForm, ProFormSelect, ProFormSwitch, ProFormText, ProFormTextArea } from '@ant-design/pro-components';
 import { Alert, Button, Form } from 'antd';
-import { useState } from 'react';
-import { FormDrawer, GuardedDrawerForm, useDiscardChanges } from '../../components/WorkbenchDrawer';
+import { useState, type ReactNode } from 'react';
+import { FormDrawer, useDiscardChanges } from '../../components/WorkbenchDrawer';
 import { ApiError, errorMessage, type Api } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
 import { useWorkbenchLeaveGuard } from '../../lib/workbench-navigation';
@@ -12,16 +12,41 @@ type Costs = {
 };
 const amountPattern = /^(?:0|[1-9]\d{0,11})(?:\.\d{1,2})?$/u;
 const amountRule = { pattern: amountPattern, message: '请输入最多两位小数的非负金额' };
-const signedAmountRule = { pattern: /^-?(?:0|[1-9]\d{0,11})(?:\.\d{1,2})?$/u, message: '请输入十进制金额，最多两位小数' };
+export function MarginWriteForm<Values extends object>({ title, close, initialValues, submit, children, disabled, form }: {
+  title: string; close: () => void; initialValues?: Partial<Values>; submit: (values: Values) => Promise<boolean>;
+  children: ReactNode; disabled?: boolean; form?: ReturnType<typeof Form.useForm<Values>>[0];
+}) {
+  const [dirty, setDirty] = useState(false);
+  const [pending, setPending] = useState(false);
+  const discard = useDiscardChanges();
+  useWorkbenchLeaveGuard(dirty || pending, (proceed, stay) => {
+    if (pending) stay?.();
+    else discard(dirty, proceed, stay);
+  });
+  return <FormDrawer title={title} onDismiss={pending ? undefined : close} dirty={dirty}>
+    <ProForm<Values> form={form} initialValues={initialValues} onValuesChange={() => setDirty(true)}
+      submitter={{ submitButtonProps: { disabled: disabled || pending, loading: pending }, resetButtonProps: false }}
+      onFinish={async (values) => {
+        setPending(true);
+        try {
+          if (await submit(values)) close();
+        } finally {
+          setPending(false);
+        }
+      }}>
+      {children}
+    </ProForm>
+  </FormDrawer>;
+}
+
 export function CostEditor({ api, row, close, saved }: { api: Api; row: Row; close: () => void; saved: () => void }) {
   const [error, setError] = useState<string>();
   const [stale, setStale] = useState(false);
-  return <GuardedDrawerForm<Costs> title={'补录成本 · ' + row.order_no} onClosed={close}
-    submitter={{ submitButtonProps: { disabled: stale } }}
+  return <MarginWriteForm<Costs> title={'补录成本 · ' + row.order_no} close={close} disabled={stale}
     initialValues={{ cost: row.cost ?? '', expedite: row.expedite, freight: row.freight, discount: row.discount,
       red_aligned: !row.reasons.some((reason) => reason.includes('红字')),
       evidence: row.evidence.find((point) => point.field === 'cost')?.reference ?? '' }}
-    onFinish={async (values) => {
+    submit={async (values) => {
       try {
         await api(orderPath(row.order_no) + '/costs', { method: 'PUT', body: {
           ...values, cost: values.cost?.trim() || null, fact_version: row.fact_version,
@@ -42,7 +67,7 @@ export function CostEditor({ api, row, close, saved }: { api: Api; row: Row; clo
     <ProFormText name="region" label="归属区域" fieldProps={{ maxLength: 120 }} />
     <ProFormTextArea name="evidence" label="核对依据" rules={[{ required: true, whitespace: true }]}
       fieldProps={{ maxLength: 1000, showCount: true }} />
-  </GuardedDrawerForm>;
+  </MarginWriteForm>;
 }
 
 export function PolicyEditor({ api, policy, close, saved }: {
@@ -103,13 +128,22 @@ export function SnapshotEditor({ api, row, close, saved }: {
   api: Api; row: Row; close: () => void; saved: () => void;
 }) {
   const [error, setError] = useState<string>();
-  return <GuardedDrawerForm<MonthClose> title={'封存月度依据 · ' + row.order_no}
-    onClosed={close} initialValues={{ expedite: '0', freight: '0', discount: '0', red_aligned: false }}
-    onFinish={async (values) => {
+  const [form] = Form.useForm<MonthClose>();
+  const period = Form.useWatch('period', form) as string | undefined;
+  const closing = useResource<{ amounts: Record<'contract' | 'invoice' | 'received', string | null>; red_aligned: boolean; book_version: string }>(
+    api, period && /^\d{4}-(?:0[1-9]|1[0-2])-01$/u.test(period)
+      ? orderPath(row.order_no) + '/snapshot-basis?period=' + period : null,
+  );
+  return <MarginWriteForm<MonthClose> title={'封存月度依据 · ' + row.order_no}
+    close={close} form={form} disabled={!closing.value || closing.pending || Boolean(closing.error)}
+    initialValues={{ expedite: row.expedite, freight: row.freight, discount: row.discount,
+      cost: row.cost ?? '', red_aligned: false }}
+    submit={async (values) => {
       try {
         await api(orderPath(row.order_no) + '/snapshots', { method: 'POST', body: {
-          ...values, contract: values.contract || null, invoice: values.invoice || null,
-          received: values.received || null, cost: values.cost || null, fact_version: row.fact_version,
+          ...values, ...closing.value?.amounts, book_version: closing.value?.book_version,
+          red_aligned: Boolean(values.red_aligned && closing.value?.red_aligned),
+          cost: values.cost || null, fact_version: row.fact_version,
         } });
         saved();
         return true;
@@ -121,14 +155,18 @@ export function SnapshotEditor({ api, row, close, saved }: {
     {error && <Alert type="error" showIcon message={error} />}
     <ProFormText name="period" label="归属月份首日" placeholder="YYYY-MM-01"
       rules={[{ required: true, pattern: /^\d{4}-(?:0[1-9]|1[0-2])-01$/u }]} />
-    {([['contract', '签约收入'], ['invoice', '开票收入'], ['received', '实收收入'],
-      ['cost', '生产成本'], ['expedite', '加急费'], ['freight', '运费'], ['discount', '折让']] as const)
+    {closing.error && <Alert type="error" showIcon message={closing.error} />}
+    {closing.value && <Alert type={closing.value.red_aligned ? 'info' : 'warning'} showIcon
+      message={closing.value.red_aligned ? '收入按该月签认净额分录封存' : '该月红字待核，只可封存为待补依据'}
+      description={Object.entries(closing.value.amounts).map(([basis, value]) =>
+        basisNames[basis as keyof typeof basisNames] + ' ' + (value ?? '待补')).join(' · ')} />}
+    {([['cost', '生产成本'], ['expedite', '加急费'], ['freight', '运费'], ['discount', '折让']] as const)
       .map(([key, label]) => <ProFormText name={key} key={key} label={label + '（不含税元）'}
         rules={['expedite', 'freight', 'discount'].includes(key) ? [{ required: true }, amountRule]
-          : [key === 'cost' ? amountRule : signedAmountRule]} />)}
+          : [amountRule]} />)}
     <ProFormText name="region" label="归属区域" fieldProps={{ maxLength: 120 }} />
-    <ProFormSwitch name="red_aligned" label="该期红字已核平" />
+    <ProFormSwitch name="red_aligned" label="该期红字已核平" disabled={!closing.value?.red_aligned} />
     <ProFormTextArea name="evidence" label="经核对的历史台账依据"
       rules={[{ required: true, whitespace: true }]} fieldProps={{ maxLength: 1000 }} />
-  </GuardedDrawerForm>;
+  </MarginWriteForm>;
 }

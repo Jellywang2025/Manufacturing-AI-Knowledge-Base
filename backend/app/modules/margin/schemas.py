@@ -68,6 +68,7 @@ class RevenueSourceCommand(Input):
 class SnapshotCommand(Input):
     period: date
     fact_version: Label
+    book_version: Label | None = None
     contract: SignedMoney | None
     invoice: SignedMoney | None
     received: SignedMoney | None

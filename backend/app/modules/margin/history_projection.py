@@ -1,14 +1,15 @@
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.core.policy import PermissionContext, current_web_operation_condition
 from app.modules.margin.models import History
 from app.modules.margin.query import warehouse
-from app.modules.margin.schemas import READ
+from app.modules.margin.schemas import DECIDE, READ
 from app.modules.margin.sources import authority, orders
+from app.modules.system.models import DataScope
 
 HISTORY_DETAILS = {"margin_change": "/margin/history/{id}"}
 
@@ -19,6 +20,11 @@ def history_rows(db: Session, context: PermissionContext, *, order_no: str | Non
     )
     with warehouse(db, context) as source:
         visible = orders(source, READ, number=order_no) if source is not None else None
+    if context.credential_type == "web" and context.data_scope == DataScope.ALL and context.allows(DECIDE):
+        base = base.where(or_(History.status != "revenue_source",
+                               and_(authority(context, DECIDE), current_web_operation_condition(context, DECIDE, all_company=True))))
+    else:
+        base = base.where(History.status != "revenue_source")
     if order_no is not None:
         base = base.where(History.order_no == order_no)
     return base.where(History.order_no.is_(None) if visible is None else or_(

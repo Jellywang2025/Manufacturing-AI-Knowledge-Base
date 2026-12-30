@@ -6,11 +6,12 @@ from time import perf_counter
 
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import insert, text, update
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.orm import Session
 
 from app.modules.fde_checklist.models import ChecklistItem
-from app.modules.system.models import Role, RolePermission
+from app.modules.ontology.object_models import BusinessObject, ObjectVersion
+from app.modules.system.models import Role, RolePermission, User
 from app.spec07_ports import ConnectorDefinition
 from tests.raw_warehouse_support import backend_pid, wait_for_blocked_session
 from tests.test_spec07_margin_behavior import sampling_log
@@ -87,19 +88,20 @@ def test_ac05_connectors_can_bind_only_matching_target_configuration(
                                         version=13, fields={"amount": "number"})]
 
     monkeypatch.setattr(app.state, "external_actions", ConfiguredPort())
-    data = (b'{"schema_version":1,"sections":{"industry":{"packs":[],"connectors":'
-            b'[{"code":"exported-ledger","kind":"feishu_bitable","version":1,"fields":{"amount":"number"}}]}}}')
-    staged = preview(transfer.client, transfer.target, data)
+    bundle, download = exported(transfer.client, transfer.source.admin, ["industry"])
+    opaque_code = bundle["sections"]["industry"]["connectors"][0]["code"]
+    assert opaque_code != "local-ledger" and "local-ledger" not in download.text
+    staged = preview(transfer.client, transfer.target, download.content)
     assert_status(apply(transfer.client, transfer.target, staged), 200)
     root = "/api/v1/transfer-pack/connector-templates"
     template = transfer.client.get(root, headers=transfer.target).json()[0]
     assert template["status"] == "pending_binding" and template["bound_code"] is None
-    path = root + "/exported-ledger/binding"
+    path = root + f"/{opaque_code}/binding"
     assert_status(transfer.client.put(path, headers=transfer.source.admin, json={"target_code": "local-ledger"}), 404)
     assert_status(transfer.client.put(path, headers=transfer.target, json={"target_code": "unknown"}), 422)
     accepted = transfer.client.put(path, headers=transfer.target, json={"target_code": "local-ledger"})
     assert_status(accepted, 200)
-    assert accepted.json() == {"code": "exported-ledger", "bound_code": "local-ledger", "status": "configured"}
+    assert accepted.json() == {"code": opaque_code, "bound_code": "local-ledger", "status": "configured"}
 
 
 def test_ac05_native_configuration_sections_import_as_local_config(transfer: TransferCase) -> None:  # noqa: F811
@@ -159,11 +161,23 @@ def stage_transfer_sample(db: Session, workspace: int) -> None:
     db.execute(insert(RolePermission), [
         {"role_id": role, "permission_code": "knowledge:read"} for role in role_ids
     ])
-    db.execute(insert(ChecklistItem), [
-        {"workspace_id": workspace, "stage_code": "quality", "title": f"质检实施节点 {index}",
-         "guide": "PERF-PRIVATE-NOTE-REPAIR1 " + "请核对投产条件。" * 600,
-         "tool_path": "/data/quality", "sort_order": 1000 + index}
-        for index in range(700)
+    object_ids = db.scalars(insert(BusinessObject).returning(BusinessObject.id, sort_by_parameter_order=True), [
+        {"workspace_id": workspace, "code": f"private_perf_{index:04}", "name": "PERF-PRIVATE-NOTE-REPAIR1",
+         "active": True, "version": 1} for index in range(700)
+    ]).all()
+    fields = [
+        {"code": f"status_{index}", "name": "本地质检状态", "kind": "enum", "required": True,
+         "options": ["待检", "合格", "不合格", "待处理", "进行中", "已完成", "已取消", "未开始",
+                     "未审核", "已审核", "启用", "停用", "普通", "加急", "正常", "异常"]}
+        for index in range(46)
+    ]
+    definition = {"name": "合成质检表单", "active": True, "fields": fields, "capabilities": ["Supplementable"],
+                  "form_fields": [field["code"] for field in fields]}
+    actor = db.scalar(select(User.id).where(User.workspace_id == workspace).order_by(User.id).limit(1))
+    assert actor is not None
+    db.execute(insert(ObjectVersion), [
+        {"object_id": identifier, "version": 1, "actor_id": actor, "definition": definition}
+        for identifier in object_ids
     ])
 
 
@@ -195,24 +209,23 @@ def test_ac05_pg_transfer_sample(transfer: TransferCase) -> None:  # noqa: F811
     for index in range(105):
         elapsed: dict[str, float] = {}
         start = perf_counter()
-        package, download = exported(client, transfer.source.admin, ["roles", "milestones"])
+        package, download = exported(client, transfer.source.admin, ["roles", "ontology"])
         elapsed["导出"] = perf_counter() - start
         data = package["sections"]
-        assert len(download.content) <= 10 * 1024 * 1024 and "PERF-PRIVATE-NOTE-REPAIR1" not in download.text
-        assert sum(row["code"].startswith("perf-role-") for row in data["roles"]) == 300
-        assert sum(1000 <= row["sort_order"] < 1700 for row in data["milestones"]) == 700
-        # 空白是标准 JSON 文件格式的合法输入。探测 10 MiB 解析上界，不把空白计作业务配置。
-        payload = download.content.ljust(10 * 1024 * 1024, b" ")
+        assert 9 * 1024 * 1024 <= len(download.content) <= 10 * 1024 * 1024
+        assert "PERF-PRIVATE-NOTE-REPAIR1" not in download.text and "private_perf_" not in download.text
+        assert sum(row["code"].startswith("p_") for row in data["roles"]) == 300
+        assert sum(row["code"].startswith("p_") and row["active"] for row in data["ontology"]) == 700
         workspace = create_workspace(client, transfer.source.token, f"transfer-perf-{index}", "迁厂性能目标")["id"]
         target = headers(transfer.source.token, workspace)
         start = perf_counter()
-        change = preview(client, target, payload)
+        change = preview(client, target, download.content)
         elapsed["首次预览"] = perf_counter() - start
         start = perf_counter()
         result = apply(client, target, change)
         assert_status(result, 200)
         assert result.json()["status"] == "applied"
-        assert exported(client, target, ["roles", "milestones"])[0]["sections"] == data
+        assert exported(client, target, ["roles", "ontology"])[0]["sections"] == data
         elapsed["首次应用及回读"] = perf_counter() - start
         start = perf_counter()
         repeated = preview(client, target, download.content)
@@ -223,7 +236,7 @@ def test_ac05_pg_transfer_sample(transfer: TransferCase) -> None:  # noqa: F811
         assert unchanged.json()["status"] == "unchanged"
         elapsed["重导应用"] = perf_counter() - start
         data["roles"][0]["name"] = "财务查阅模板"
-        altered = dumps(package, ensure_ascii=False).encode()
+        altered = dumps(package, ensure_ascii=False, separators=(",", ":")).encode()
         start = perf_counter()
         conflict = preview(client, target, altered)
         elapsed["冲突预览"] = perf_counter() - start

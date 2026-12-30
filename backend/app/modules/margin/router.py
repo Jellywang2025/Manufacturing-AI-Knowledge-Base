@@ -10,7 +10,7 @@ from app.core.policy import WebContext
 from app.infra.db import Database
 from app.modules.margin.history_projection import history_rows
 from app.modules.margin.models import History, PolicyDraft
-from app.modules.margin.query import Margin, evidence_page, get_policy, get_result, one
+from app.modules.margin.query import Margin, evidence_page, get_policy, get_result, money, one
 from app.modules.margin.schemas import (
     DECIDE,
     READ,
@@ -22,6 +22,7 @@ from app.modules.margin.schemas import (
     SnapshotCommand,
 )
 from app.modules.margin.service import (
+    closing_basis,
     configure_revenue,
     require,
     save_cost,
@@ -72,13 +73,14 @@ def order_evidence(
     order_no: Label, context: WebContext, db: Database, fact_version: Label,
     basis: Revenue | None = None, period: date | None = None, include_expedite: bool | None = None,
     policy_version: Id | None = None, limit: Limit = 20, offset: Offset = 0,
+    kind: Literal["income", "red"] = "income",
     start: Annotated[date | None, Query(alias="from")] = None,
     end: Annotated[date | None, Query(alias="to")] = None,
 ) -> JsonObject:
     return evidence_page(db, context, MarginQuery(
         order_no=order_no, basis=basis, period=period, include_expedite=include_expedite,
         policy_version=policy_version, limit=limit, offset=offset,
-    ), fact_version, start=start, end=end)
+    ), fact_version, start=start, end=end, kind=kind)
 
 
 @router.get("/revenue-sources")
@@ -104,6 +106,13 @@ def write_revenue_source(form: RevenueSourceCommand, context: WebContext, db: Da
         log_rejected(db, context, error.status_code)
         raise
     return result
+
+
+@router.get("/orders/{order_no}/snapshot-basis")
+def snapshot_basis(order_no: Label, period: date, context: WebContext, db: Database) -> JsonObject:
+    signed, aligned, version = closing_basis(db, context, order_no, period)
+    return {"amounts": {key: str(money(value)) if value is not None else None for key, value in signed.items()},
+            "red_aligned": aligned, "book_version": version}
 
 
 @router.post("/orders/{order_no}/snapshots", status_code=201)

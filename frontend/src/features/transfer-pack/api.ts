@@ -7,7 +7,7 @@ export type Section = keyof typeof sections;
 export const statuses = { exported: '已导出', preview: '待应用', applied: '已应用', unchanged: '配置一致' };
 export type Status = keyof typeof statuses;
 export type Receipt = { id: number; version: number; status: Status };
-export type Change = { section: Section; code: string; action: 'add' | 'conflict' };
+export type Change = { section: Section; code: string; action: 'add' | 'conflict'; needs_local_review?: boolean };
 export type Preview = Omit<Receipt, 'status'> & { status: Status | 'expired'; changes: Change[]; conflicts: Change[] };
 export type History = Receipt & {
   kind: 'export' | 'preview'; sections: Section[]; actor_id: number; created_at: string; updated_at: string;

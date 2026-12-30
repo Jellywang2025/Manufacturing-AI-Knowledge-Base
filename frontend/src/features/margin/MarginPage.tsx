@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { BusinessTable } from '../../components/BusinessTable';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
 import { useOptionalSearch } from '../../lib/use-optional-search';
+import { useWorkbenchNavigation } from '../../lib/workbench-navigation';
 import { useResource } from '../../lib/use-resource';
 import type { PageContext } from '../../routes/page';
 import { scopedBusinessLink } from '../analytics/playbook/analysis-target';
@@ -32,7 +33,9 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
   const { api } = context;
   const [search, , write] = useOptionalSearch();
   const [revision, setRevision] = useState(0);
-  const [editing, edit] = useState<'policy' | 'cost' | 'sources' | 'snapshot'>();
+  const [editor, setEditor] = useState<{ kind: 'policy' | 'cost' | 'sources' | 'snapshot'; order?: string }>();
+  const editing = editor?.kind;
+  const navigation = useWorkbenchNavigation();
   const [feedback, setFeedback] = useState('');
   const read = (key: string) => search.get('margin.' + key) ?? '';
   const set = (updates: Record<string, string | undefined>) => {
@@ -45,6 +48,9 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
   const policy = useResource<Policy>(api, marginPath + '/policy', revision, false, true);
   const history = read('tab') === 'history';
   const selected = read('detail') || search.get('order_no') || '';
+  const edit = (kind?: NonNullable<typeof editor>['kind']) => setEditor(kind ? {
+    kind, order: kind === 'cost' || kind === 'snapshot' ? selected : undefined,
+  } : undefined);
   const page = Math.min(100000, Math.max(1, Number(read('page')) || 1));
   const size = [10, 20, 50, 100].includes(Number(read('size'))) ? Number(read('size')) : 20;
   const basis = (options.some((option) => option.value === read('basis')) ? read('basis') : undefined) as Basis | undefined;
@@ -77,12 +83,14 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
   }
   const detail = useResource<Result>(api, history || !selected || !formal ? null
     : marginPath + '/orders?' + detailParams, revision, false, true);
-  const writable = useResource<Row>(api, !selected || (editing !== 'cost' && editing !== 'snapshot') ? null
-    : orderPath(selected), revision, false, true);
+  const currentOrder = editor?.order ?? selected;
+  const writable = useResource<Row>(api, currentOrder && (editing === 'cost' || editing === 'snapshot'
+    || (!history && context.allows('margin:decide'))) ? orderPath(currentOrder) : null, revision, false, true);
   const detailValue = detail.value?.items[0];
   const detailError = detail.error;
-  const proposal = useResource<Proposal>(api, detailValue?.proposal_id && context.allows('margin:decide')
-    ? '/harness/proposals/' + detailValue.proposal_id : null, revision, false, true);
+  const formalOrder = writable.error || writable.value?.order_no !== selected ? undefined : writable.value;
+  const proposal = useResource<Proposal>(api, formalOrder?.proposal_id && context.allows('margin:decide')
+    ? '/harness/proposals/' + formalOrder.proposal_id : null, revision, false, true);
   const canEditPolicy = context.profile.data_scope === 'ALL' && context.allows('margin:decide');
   const historyId = Number(read('change'));
   const chooseOrder = (number?: string) => {
@@ -95,7 +103,15 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
   return <div className="page-stack">
     <div className="page-heading"><h1>订单毛利与异常损耗</h1></div>
     {feedback && <Alert type="success" message={feedback} closable onClose={() => setFeedback('')} />}
-    <Tabs activeKey={history ? 'history' : 'orders'} onChange={(key) => set({ tab: key, detail: undefined, change: undefined })}
+    <Tabs activeKey={history ? 'history' : 'orders'} onChange={(key) => navigation.run(() => {
+      edit(undefined);
+      const next = new URLSearchParams(search);
+      next.delete('order_no');
+      next.delete('margin.detail');
+      next.delete('margin.change');
+      next.set('margin.tab', key);
+      write(next);
+    })}
       items={[{ key: 'orders', label: '订单毛利' }, { key: 'history', label: '变更历史' }]} />
     {history ? <MarginHistory api={api} workspaceId={workspaceId} revision={revision} refresh={refresh}
       selected={historyId > 0 ? historyId : undefined} open={(id) => set({ change: id?.toString() })} /> : <>
@@ -181,9 +197,9 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
           {fieldLabels[item.field] ?? item.field} · {item.record_id}{item.batch ? ' · 批次 ' + item.batch : ''}
           {item.reference && <div>{item.reference}</div>}
         </li>)}</ul>
-        {detailValue.status === 'valid' && <RevenueEvidence key={detailValue.fact_version}
-          api={api} row={detailValue} query={detailParams} />}
-        {detailValue.proposal_id && context.allows('margin:decide') && <Space direction="vertical" style={{ width: '100%' }}>
+        <RevenueEvidence key={detailValue.fact_version} api={api} row={detailValue} query={detailParams} />
+        {formalOrder?.proposal_id && context.allows('margin:decide') && <Space direction="vertical" style={{ width: '100%' }}>
+          <Tag>企业生效卡 · {basisNames[formalOrder.basis]} · {formalOrder.include_expedite ? '分摊加急费' : '不分摊加急费'}</Tag>
           <Link to={scopedBusinessLink('/business/inbox', new URLSearchParams({ kind: 'proposal' }), workspaceId)}>查看待我拍板</Link>
           {proposal.error && <Alert type="error" message={proposal.error} />}
           {proposal.value && <StopCard key={proposal.value.version} card={proposal.value} api={api} channel="web"
@@ -193,35 +209,47 @@ function MarginWorkbench({ context, workspaceId }: { context: PageContext; works
     </WorkbenchDrawer>}
     {(editing === 'cost' || editing === 'snapshot') && !writable.value && <WorkbenchDrawer title="读取企业生效事实"
       onDismiss={() => edit(undefined)}>{writable.error ? <Alert type="error" message={writable.error} showIcon /> : <Spin />}</WorkbenchDrawer>}
-    {!history && editing === 'cost' && writable.value && context.allows('margin:write') && <CostEditor api={api}
+    {editing === 'cost' && writable.value && context.allows('margin:write') && <CostEditor api={api}
       row={writable.value} close={() => { edit(undefined); refresh(); }} saved={() => saved('毛利依据已保存')} />}
-    {!history && editing === 'snapshot' && writable.value && canEditPolicy && <SnapshotEditor api={api}
+    {editing === 'snapshot' && writable.value && canEditPolicy && <SnapshotEditor api={api}
       row={writable.value} close={() => { edit(undefined); refresh(); }} saved={() => saved('月度依据已封存')} />}
-    {!history && editing === 'policy' && policy.value && canEditPolicy && <PolicyEditor api={api}
+    {editing === 'policy' && policy.value && canEditPolicy && <PolicyEditor api={api}
       policy={policy.value} close={() => { edit(undefined); refresh(); }} saved={() => saved('企业毛利口径已确认')} />}
-    {!history && editing === 'sources' && canEditPolicy && <MarginSources api={api}
+    {editing === 'sources' && canEditPolicy && <MarginSources api={api}
       close={() => { edit(undefined); refresh(); }} />}
   </div>;
 }
 
 function RevenueEvidence({ api, row, query }: { api: PageContext['api']; row: Row; query: URLSearchParams }) {
   const [page, setPage] = useState(0);
+  const [kind, setKind] = useState<'income' | 'red'>('income');
+  const open = (next: typeof kind) => { setKind(next); setPage(1); };
   const params = new URLSearchParams({
     basis: row.basis, include_expedite: String(row.include_expedite), policy_version: String(row.policy_version),
-    fact_version: row.fact_version, limit: '20', offset: String(Math.max(0, page - 1) * 20),
+    kind, fact_version: row.fact_version, limit: '20', offset: String(Math.max(0, page - 1) * 20),
   });
   for (const field of ['period', 'from', 'to']) {
     const value = query.get(field);
     if (value) params.set(field, value);
   }
   const result = useResource<Page<Evidence>>(api, page ? orderPath(row.order_no) + '/evidence?' + params : null);
-  return <section aria-label="收入分录">
-    {!page && <Button onClick={() => setPage(1)}>查看收入分录索引</Button>}
+  return <section aria-label="收入与红字分录">
+    <Space wrap>
+      <Button type={page > 0 && kind === 'income' ? 'primary' : 'default'} onClick={() => open('income')}>查看收入分录索引</Button>
+      <Button type={page > 0 && kind === 'red' ? 'primary' : 'default'} onClick={() => open('red')}>查看红字及原票</Button>
+    </Space>
     {result.error && <Alert type="error" showIcon message={result.error} />}
     {page > 0 && result.pending && <Spin />}
     {result.value && <>
       <ul>{result.value.items.map((point, index) => <li key={point.record_id + ':' + index}>
-        {point.record_id} · {point.source} · {amount(point.value)} 元
+        {point.record_id} · {point.source}{point.value != null && ' · ' + amount(point.value) + ' 元'}
+        {point.batch && ' · 批次 ' + point.batch + ' / 行 ' + point.position}
+        {point.business_date && ' · ' + point.business_date}
+        {point.approval && <div>签认 · 映射 {point.approval.mapping_id} · 第 {point.approval.revision} 版 · {point.approval.amount_field}
+          {point.approval.reference && ' · ' + point.approval.reference}</div>}
+        {kind === 'red' && (point.original ? <div>原票 {point.original.record_id} · {point.original.source}
+          {' · 批次 ' + point.original.batch + ' / 行 ' + point.original.position}</div> : ' · 原票待核')}
+        {point.reference && <div>{point.reference}</div>}
       </li>)}</ul>
       <Pagination current={page} pageSize={20} total={result.value.total} onChange={setPage} showSizeChanger={false} />
     </>}

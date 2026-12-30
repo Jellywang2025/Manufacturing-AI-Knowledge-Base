@@ -48,3 +48,25 @@ class PortableKey(Base):
     kind: Mapped[str] = mapped_column(String(16), primary_key=True)
     native_id: Mapped[int] = mapped_column(primary_key=True)
     code: Mapped[str] = mapped_column(String(80))
+
+
+class PortableAlias(Base):
+    __tablename__ = "transfer_portable_alias"
+    __table_args__ = (UniqueConstraint("workspace_id", "kind", "code"),)
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    local_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    code: Mapped[str] = mapped_column(String(80))
+
+
+class LocalReview(Base):
+    __tablename__ = "transfer_local_review"
+    __table_args__ = (UniqueConstraint("workspace_id", "section", "bound_id"),)
+
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("sys_workspace.id"), primary_key=True)
+    section: Mapped[str] = mapped_column(String(16), primary_key=True)
+    code: Mapped[str] = mapped_column(String(80), primary_key=True)
+    definition: Mapped[dict[str, JsonValue]] = mapped_column(JSON)
+    bound_id: Mapped[int | None]
+    bound_witness: Mapped[str | None] = mapped_column(String(64))

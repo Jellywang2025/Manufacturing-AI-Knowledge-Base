@@ -11,13 +11,15 @@ import { useWorkbenchLeaveGuard } from '../../lib/workbench-navigation';
 import { AssetLedger } from '../rule-assets/AssetLedger';
 import { root, sections, statuses, type Change, type Detail, type History, type Preview, type Receipt, type Section } from './api';
 import { TransferConnectors } from './TransferConnectors';
+import { TransferLocalReview } from './TransferLocalReview';
 
 const sectionKeys = Object.keys(sections) as Section[];
 const options = sectionKeys.map((value) => ({ value, label: sections[value] }));
 const columns: ProColumns<Change>[] = [
   { title: '配置段', render: (_, row) => sections[row.section] },
   { title: '配置编号', dataIndex: 'code' },
-  { title: '结果', render: (_, row) => row.action === 'conflict' ? <Tag color="red">已有配置冲突</Tag> : <Tag color="blue">新增</Tag> },
+  { title: '结果', render: (_, row) => row.action === 'conflict' ? <Tag color="red">已有配置冲突</Tag>
+    : row.needs_local_review ? <Tag color="gold">待本地补齐</Tag> : <Tag color="blue">新增</Tag> },
 ];
 
 async function download(api: Api, id: number) {
@@ -142,6 +144,7 @@ export function TransferPack({ api, workspaceId, ref }: { api: Api; workspaceId:
         {exportAction.result.message && <Alert type="success" showIcon message={exportAction.result.message} />}
       </Space>
     </Card>
+    <TransferLocalReview api={api} workspaceId={workspaceId} revision={revision} refresh={refresh} />
     <TransferConnectors api={api} workspaceId={workspaceId} revision={revision} refresh={refresh} />
     <Card size="small" title="迁厂历史">
       <AssetLedger<History> api={api} name="transfer-history" path={root + '/history'} workspaceId={workspaceId}
@@ -172,6 +175,8 @@ export function TransferPack({ api, workspaceId, ref }: { api: Api; workspaceId:
     </WorkbenchDrawer>}
     {(prepare || resumeId > 0) && <WorkbenchDrawer title="导入到当前工厂" size="compare" onDismiss={close}>
       {finished ? <Result status="success" title={staged.status === 'applied' ? '配置已应用' : '配置一致'}
+        subTitle={staged.changes.some((row) => row.needs_local_review)
+          ? '待补项目已加入本地复核，补齐并完成核验后可关联目标配置。' : undefined}
         extra={<Button type="primary" onClick={close}>完成</Button>} /> : <Space direction="vertical" style={{ width: '100%' }}>
         <Upload accept=".json,application/json" maxCount={1} disabled={importAction.pending}
           onRemove={() => {
@@ -194,7 +199,9 @@ export function TransferPack({ api, workspaceId, ref }: { api: Api; workspaceId:
         {staged && <>
           <Alert type={staged.conflicts.length ? 'warning' : 'info'} showIcon
             message={staged.conflicts.length ? '目标厂已有同编号配置，请先核对冲突' : '已生成差异预览'}
-            description={staged.changes.length + ' 项新增 · ' + staged.conflicts.length + ' 项冲突'} />
+            description={staged.changes.filter((row) => !row.needs_local_review).length + ' 项可应用 · '
+              + staged.changes.filter((row) => row.needs_local_review).length + ' 项待本地补齐 · '
+              + staged.conflicts.length + ' 项冲突'} />
           <BusinessTable<Change> id="transfer-preview" rowKey={(item) => item.section + ':' + item.code}
             rows={[...staged.conflicts, ...staged.changes]} columns={[...columns,
               { title: '字段', render: (_, row) => <Button type="link" onClick={() => setDifference(row)}>查看差异</Button> },

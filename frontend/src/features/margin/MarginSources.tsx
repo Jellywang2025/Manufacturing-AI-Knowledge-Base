@@ -1,13 +1,14 @@
 import { ProFormSelect, ProFormTextArea } from '@ant-design/pro-components';
 import { Alert, Button, List, Spin, Tag } from 'antd';
 import { useState } from 'react';
-import { GuardedDrawerForm, WorkbenchDrawer } from '../../components/WorkbenchDrawer';
+import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
 import { errorMessage, type Api } from '../../lib/api';
 import { useResource } from '../../lib/use-resource';
+import { MarginWriteForm } from './MarginEditor';
 import { basisNames, marginPath, type Basis } from './api';
 
 type Source = { basis: Basis; table_name: string; fields: string[]; revision: number;
-  amount_field?: string; red_reference_field?: string };
+  amount_field?: string; red_reference_field?: string; reference?: string };
 type Registry = { mapping_id: number | null; items: Source[] };
 type Form = { amount_field: string; red_reference_field?: string; reference: string };
 
@@ -17,9 +18,9 @@ export function MarginSources({ api, close }: { api: Api; close: () => void }) {
   const [error, setError] = useState<string>();
   const results = useResource<Registry>(api, marginPath + '/revenue-sources', revision);
   const mappingId = results.value?.mapping_id;
-  if (active && mappingId) return <GuardedDrawerForm<Form> title={'签认不含税来源 · ' + basisNames[active.basis]}
-    initialValues={active} onClosed={() => { setActive(undefined); setError(undefined); }}
-    onFinish={async (values) => {
+  if (active && mappingId) return <MarginWriteForm<Form> title={'签认不含税来源 · ' + basisNames[active.basis]}
+    initialValues={active} close={() => { setActive(undefined); setError(undefined); }}
+    submit={async (values) => {
       try {
         await api(marginPath + '/revenue-sources', { method: 'PUT', body: {
           ...values, mapping_id: mappingId, basis: active.basis, table_name: active.table_name,
@@ -39,7 +40,7 @@ export function MarginSources({ api, close }: { api: Api; close: () => void }) {
       options={active.fields.map((value) => ({ value, label: value }))} />}
     <ProFormTextArea name="reference" label="财务核对依据" rules={[{ required: true, whitespace: true }]}
       fieldProps={{ maxLength: 1000 }} />
-  </GuardedDrawerForm>;
+  </MarginWriteForm>;
   return <WorkbenchDrawer title="签认不含税收入来源" onDismiss={close}>
     {results.error ? <Alert type="error" message={results.error} showIcon />
       : results.value ? <List dataSource={results.value.items}

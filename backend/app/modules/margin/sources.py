@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Numeric,
+    String,
     and_,
     case,
     cast,
@@ -16,15 +17,20 @@ from sqlalchemy import (
     null,
     or_,
     select,
+    true,
+    tuple_,
     union,
 )
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.selectable import CTE
+from sqlalchemy.sql.selectable import CTE, Select
 
 from app.core.policy import (
     PermissionContext,
+    active_department_condition,
+    active_user_condition,
     current_operation_condition,
     current_web_operation_condition,
 )
@@ -32,7 +38,10 @@ from app.infra.raw_warehouse import FINGERPRINT, ROW_NUMBER, RawWorkspace, _enco
 from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.contract_list_queries import mapped_source, signed_day, trim
-from app.spec07_ports import Revenue
+from app.modules.margin.models import RevenueSource
+from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.system.models import DataScope, Department, Role, RoleDepartment, User, UserRole
+from app.spec07_ports import JsonObject, Revenue
 from otc_domain_pack.mapping_allocations import classifications
 from otc_domain_pack.mapping_schemas import Binding
 from otc_domain_pack.mapping_templates import CONTRACT_PATHS
@@ -42,6 +51,8 @@ class MarginWarehouse(AnalyticsWarehouse):
     revenue_fields: dict[tuple[Revenue, str], str]
     red_references: dict[str, str]
     approval_revision: str
+    invoice_revision: str
+    approvals: dict[tuple[Revenue, str], JsonObject]
 
 
 def cents(value: Decimal) -> int:
@@ -105,9 +116,67 @@ def scope(source: AnalyticsWarehouse, fields: dict[str, Any], *, inherited: bool
         source.context, "department_id" if "department_id" in fields else None,
         "owner_user_id" if "owner_user_id" in fields else None,
     )
-    return literal(True) if allowed is None else or_(false(), *(
+    upper = literal(True) if allowed is None else or_(false(), *(
         fields[item.field].in_(sorted(item.values)) for item in allowed
     ))
+    if source.context.credential_type != "web":
+        return upper
+    return and_(upper, live_web_scope(
+        source.context, fields.get("owner_user_id", null()), fields.get("department_id", null()),
+    ))
+
+
+def current_mapping(source: MarginWarehouse):
+    latest = select(MappingVersion.id).where(
+        MappingVersion.workspace_id == source.mapping.workspace_id,
+    ).order_by(MappingVersion.id.desc()).limit(1).scalar_subquery()
+    return latest == source.mapping.id
+
+
+def current_approvals(source: MarginWarehouse):
+    records = select(RevenueSource.revision).where(
+        RevenueSource.workspace_id == source.mapping.workspace_id, RevenueSource.mapping_id == source.mapping.id,
+    )
+    allowed = [(basis, origin, value["revision"]) for (basis, origin), value in source.approvals.items()]
+    stamp = tuple_(RevenueSource.basis, RevenueSource.table_name, RevenueSource.revision)
+    count = select(func.count()).select_from(records.subquery()).scalar_subquery()
+    return and_(count == len(allowed), ~records.where(~stamp.in_(allowed)).exists())
+
+
+def role_scope(workspace: int, user: Any, role: Any, owner: Any, department: Any):
+    dept = aliased(Department)
+    depart = cast(dept.id, String)
+    own_dept = cast(user.dept_id, String)
+    child = or_(
+        dept.ancestors.like(literal("%,") + own_dept + literal(",%")),
+        dept.ancestors.like(literal("%,") + own_dept),
+    )
+    custom = select(RoleDepartment.dept_id).where(
+        RoleDepartment.role_id == role.id, RoleDepartment.dept_id == dept.id,
+    ).correlate_except(RoleDepartment).exists()
+    in_department = select(dept.id).where(
+        depart == department,
+        active_department_condition(workspace, dept.id),
+        or_(
+            and_(role.data_scope.in_((DataScope.DEPT_ONLY, DataScope.DEPT_AND_CHILD)), dept.id == user.dept_id),
+            and_(role.data_scope == DataScope.DEPT_AND_CHILD, child),
+            and_(role.data_scope == DataScope.CUSTOM_DEPT, custom),
+        ),
+    ).correlate_except(dept).exists()
+    return or_(
+        role.data_scope == DataScope.ALL,
+        and_(role.data_scope == DataScope.SELF_ONLY, cast(user.id, String) == owner),
+        in_department,
+    )
+
+
+def live_web_scope(context: PermissionContext, owner: Any, department: Any):
+    workspace = context.selected_workspace()
+    return select(Role.id).join(UserRole, UserRole.role_id == Role.id).join(User).where(
+        User.id == context.user_id, User.workspace_id == workspace, active_user_condition(),
+        Role.id.in_(context.role_ids), Role.workspace_id == workspace, Role.is_active, Role.deleted_at.is_(None),
+        role_scope(workspace, User, Role, owner, department),
+    ).correlate_except(Role, UserRole, User).exists()
 
 
 def business_day(source: AnalyticsWarehouse, value: Any):
@@ -150,10 +219,12 @@ def linked_table(source: MarginWarehouse, names: Any, origin: Any):
     return search(names, needle) > 0
 
 
-def orders(source: MarginWarehouse, permission: str, *, number: str | None = None) -> CTE | None:
+def order_inputs(
+    source: MarginWarehouse, *, number: str | None = None, candidates: Select[tuple[str]] | None = None,
+) -> tuple[CTE | None, CTE | None]:
     paths = CONTRACT_PATHS.intersection(source.draft.enabled_paths)
     if not paths:
-        return None
+        return None, None
     default = next(iter(paths)) if len(paths) == 1 else None
     types = classifications(CONTRACT_PATHS, source.draft.path_values)
     branches, contracts = [], []
@@ -177,6 +248,8 @@ def orders(source: MarginWarehouse, permission: str, *, number: str | None = Non
         ).where(key != "")
         if number is not None:
             branch = branch.where(key == _encode(number))
+        if candidates is not None:
+            branch = branch.where(key.in_(candidates))
         branches.append(branch)
         for parent in source.joins(binding, "contract_no", "contracts"):
             mapped_contract = projection(source, parent, {"contract_no"}, {"contract_type", "signed_date"})
@@ -195,12 +268,19 @@ def orders(source: MarginWarehouse, permission: str, *, number: str | None = Non
                 ledger.c[ROW_NUMBER.value].label("contract_position"),
                 line_witness(ledger, parent.source.table_name).label("contract_witness"),
             ))
-    candidates, parents = combine(branches), combine(contracts)
-    if candidates is None or parents is None:
+    return combine(branches), combine(contracts)
+
+
+def orders(
+    source: MarginWarehouse, permission: str, *, number: str | None = None,
+    candidates: Select[tuple[str]] | None = None,
+) -> CTE | None:
+    raw_orders, parents = order_inputs(source, number=number, candidates=candidates)
+    if raw_orders is None or parents is None:
         return None
     physical = select(
-        *candidates.c, func.row_number().over(partition_by=candidates.c.number,
-            order_by=(candidates.c.origin, candidates.c.batch, candidates.c.position)).label("first"),
+        *raw_orders.c, func.row_number().over(partition_by=raw_orders.c.number,
+            order_by=(raw_orders.c.origin, raw_orders.c.batch, raw_orders.c.position)).label("first"),
     ).cte()
     count = func.count()
     relationship = and_(
@@ -240,7 +320,7 @@ def orders(source: MarginWarehouse, permission: str, *, number: str | None = Non
         case((and_(grouped.c.coherent == 1, unique.c.contract.is_not(None)), 1), else_=0).label("coherent"),
     ).join(physical, and_(physical.c.number == grouped.c.number, physical.c.first == 1)).outerjoin(
         unique, and_(unique.c.order_origin == grouped.c.origin, unique.c.contract == grouped.c.contract),
-    ).where(authority(source.context, permission)).cte()
+    ).where(authority(source.context, permission), current_mapping(source), current_approvals(source)).cte()
 
 
 def invoices(source: MarginWarehouse) -> CTE | None:
@@ -265,12 +345,12 @@ def invoices(source: MarginWarehouse) -> CTE | None:
             value["contract_no"].label("contract"), literal(origin).label("origin"),
             raw.c.ingest_batch_id.label("batch"), raw.c[ROW_NUMBER.value].label("position"),
             amount(source, value.get("net", null())).label("cents"),
-            amount(source, value.get("invoice_amount", value.get("net", null()))).label("posted"),
+            amount(source, value.get("invoice_amount", null())).label("posted"),
             value.get("invoice_date", null()).label("posted_on"),
             value.get("red_ref", null()).label("red_ref"), line_witness(raw, origin).label("witness"),
             case((scope(source, value, inherited=True), 1), else_=0).label("visible"),
             literal("," + ",".join(sorted({item.source.table_name for item in sales})) + ",").label("links"),
-        ).where(value["invoice_no"] != "")
+        )
         branches.append(branch)
     original = combine(branches)
     if original is None:
@@ -278,28 +358,65 @@ def invoices(source: MarginWarehouse) -> CTE | None:
     return select(*original.c, func.count().over(partition_by=original.c.entry).label("copies")).cte()
 
 
-def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE) -> CTE:
+def ordered_invoices(source: MarginWarehouse, parent: CTE, table: CTE, *, cutoff: date | None = None) -> CTE:
     original = table.alias("red_original")
-    credits = select(table.c.red_ref, table.c.number, table.c.contract, func.sum(table.c.posted).label("total")).where(
-        table.c.posted < 0, table.c.red_ref.is_not(None),
-    ).group_by(table.c.red_ref, table.c.number, table.c.contract).cte()
-    linked = select(original.c.entry, original.c.number, original.c.contract, original.c.witness).join(credits, and_(
-        original.c.entry == credits.c.red_ref, original.c.number == credits.c.number,
-        original.c.contract == credits.c.contract, -credits.c.total <= original.c.posted,
-    )).where(
-        original.c.copies == 1,
-        original.c.visible == 1, original.c.posted > 0,
-    ).cte()
-    return select(
-        *table.c, case((table.c.posted < 0, 1), else_=0).label("credit"),
-        linked.c.witness.label("red_link"),
-        case((linked.c.witness.is_not(None), 1), else_=0).label("red_linked"),
-        case((and_(table.c.copies == 1, table.c.visible == 1), 1), else_=0).label("usable"),
+    associated = select(
+        *table.c,
+        business_day(source, table.c.posted_on).label("day"),
+        parent.c.origin.label("order_origin"),
     ).join(parent, and_(
         parent.c.number == table.c.number, parent.c.contract == table.c.contract,
         linked_table(source, table.c.links, parent.c.origin),
-    )).outerjoin(linked, and_(
-        linked.c.entry == table.c.red_ref, linked.c.number == table.c.number, linked.c.contract == table.c.contract,
+    ))
+    if cutoff is not None:
+        day = business_day(source, table.c.posted_on)
+        associated = associated.where(day.is_(None) | (func.concat(day, "") <= cutoff.isoformat()))
+    bills = associated.cte()
+    known_number = func.nullif(bills.c.entry, "").is_not(None)
+    # 认定冲红优先采用财务签认的净额方向。通用金额只作交叉核对与缺签认时的风险提示。
+    negative = or_(bills.c.cents < 0, bills.c.posted < 0)
+    conflict = or_(
+        and_(bills.c.cents < 0, bills.c.posted >= 0),
+        and_(bills.c.cents >= 0, bills.c.posted < 0),
+    )
+    unresolved = or_(
+        ~known_number, and_(bills.c.cents.is_(None), bills.c.posted.is_(None)),
+        func.coalesce(conflict, false()), and_(~func.coalesce(negative, false()), func.nullif(bills.c.red_ref, "").is_not(None)),
+    )
+    credits = select(
+        bills.c.red_ref, bills.c.number, bills.c.contract, bills.c.order_origin,
+        func.sum(bills.c.cents).label("total"), func.min(bills.c.day).label("first_day"),
+    ).where(
+        or_(bills.c.cents < 0, func.nullif(bills.c.red_ref, "").is_not(None)),
+    ).group_by(bills.c.red_ref, bills.c.number, bills.c.contract, bills.c.order_origin).having(
+        func.count() == func.count(case((and_(
+            bills.c.visible == 1, bills.c.copies == 1, known_number, ~unresolved, bills.c.cents < 0,
+        ), bills.c.day))),
+    ).cte()
+    blue_day = business_day(source, original.c.posted_on)
+    linked = select(
+        original.c.entry, original.c.number, original.c.contract, original.c.witness,
+        original.c.origin, original.c.batch, original.c.position, original.c.cents, blue_day.label("day"),
+    ).join(credits, and_(
+        original.c.entry == credits.c.red_ref, original.c.number == credits.c.number,
+        original.c.contract == credits.c.contract, -credits.c.total <= original.c.cents,
+        linked_table(source, original.c.links, credits.c.order_origin),
+        blue_day <= credits.c.first_day,
+    )).where(
+        original.c.copies == 1, original.c.visible == 1, original.c.cents > 0,
+        func.coalesce(original.c.posted >= 0, true()),
+        func.nullif(original.c.red_ref, "").is_(None),
+    ).cte()
+    return select(
+        *bills.c, case((or_(negative, unresolved), 1), else_=0).label("credit"),
+        linked.c.witness.label("red_link"), linked.c.entry.label("original_entry"),
+        linked.c.origin.label("original_origin"), linked.c.batch.label("original_batch"),
+        linked.c.position.label("original_position"), linked.c.cents.label("original_cents"),
+        linked.c.day.label("original_day"),
+        case((and_(~unresolved, linked.c.witness.is_not(None)), 1), else_=0).label("red_linked"),
+        case((and_(known_number, bills.c.copies == 1, bills.c.visible == 1, ~unresolved), 1), else_=0).label("usable"),
+    ).outerjoin(linked, and_(
+        linked.c.entry == bills.c.red_ref, linked.c.number == bills.c.number, linked.c.contract == bills.c.contract,
     )).cte()
 
 
@@ -318,6 +435,7 @@ def order_entries(source: MarginWarehouse, parent: CTE) -> CTE | None:
             raw.c[ROW_NUMBER.value].label("position"),
             amount(source, value.get("net", null())).label("cents"),
             parent.c.signed_on.label("posted_on"),
+            line_witness(raw, origin).label("witness"), parent.c.number,
             literal(1).label("usable"),
         ).join(parent, and_(
             parent.c.number == value["sales_order_no"], parent.c.contract == value["contract_no"],
@@ -347,7 +465,7 @@ def payments(source: MarginWarehouse, invoice_table: CTE) -> CTE | None:
             value.get("payment_date", null()).label("posted_on"), line_witness(raw, origin).label("witness"),
             case((scope(source, value, inherited=True), 1), else_=0).label("visible"),
             literal("," + ",".join(sorted({item.source.table_name for item in related})) + ",").label("links"),
-        ).where(value["payment_no"] != ""))
+        ))
     original = combine(branches)
     if original is None:
         return None
@@ -355,8 +473,11 @@ def payments(source: MarginWarehouse, invoice_table: CTE) -> CTE | None:
     return select(
         ranked.c.entry, ranked.c.origin, ranked.c.batch, ranked.c.position,
         ranked.c.cents, ranked.c.posted_on, invoice_table.c.number, invoice_table.c.entry.label("invoice"),
+        invoice_table.c.origin.label("invoice_origin"), invoice_table.c.batch.label("invoice_batch"),
+        invoice_table.c.position.label("invoice_position"),
         func.concat(ranked.c.witness, ":", invoice_table.c.witness).label("witness"),
-        case((and_(ranked.c.copies == 1, ranked.c.visible == 1, invoice_table.c.usable == 1), 1), else_=0)
+        case((and_(ranked.c.copies == 1, ranked.c.visible == 1,
+                    func.nullif(ranked.c.entry, "").is_not(None), invoice_table.c.usable == 1), 1), else_=0)
         .label("usable"),
     ).join(invoice_table, and_(
         ranked.c.invoice == invoice_table.c.entry, ranked.c.contract == invoice_table.c.contract,
@@ -394,10 +515,10 @@ def totals(source: AnalyticsWarehouse, rows: CTE, *, require_date: bool) -> CTE:
     ).group_by(rows.c.number).cte()
 
 
-def red_totals(source: AnalyticsWarehouse, rows: CTE) -> CTE:
+def red_totals(source: MarginWarehouse, rows: CTE) -> CTE:
     return select(
         rows.c.number,
-        witnesses(source, func.concat(rows.c.witness, ":", rows.c.red_link),
+        witnesses(source, func.concat(rows.c.witness, ":", rows.c.red_link, ":", source.invoice_revision),
                   rows.c.origin, rows.c.batch, rows.c.position).label("witness"),
         func.min(case((and_(rows.c.usable == 1, rows.c.red_linked == 1), 1), else_=0)).label("linked"),
     ).where(rows.c.credit == 1).group_by(rows.c.number).cte()

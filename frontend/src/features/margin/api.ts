@@ -2,7 +2,12 @@ export type Basis = 'contract' | 'invoice' | 'received';
 export const basisNames: Record<Basis, string> = { contract: '签约收入', invoice: '开票收入', received: '实收收入' };
 
 export type Policy = { version: number; basis: Basis; include_expedite: boolean; redline: string };
-export type Evidence = { source: string; record_id: string; field: string; batch?: number; reference?: string; value?: string | null };
+export type Evidence = {
+  source: string; record_id: string; field: string; batch?: number; position?: number;
+  reference?: string; value?: string | null; business_date?: string | null;
+  original?: Evidence | null;
+  approval?: { mapping_id: number; revision: number; amount_field: string; reference?: string } | null;
+};
 export type Row = {
   order_no: string; status: 'valid' | 'missing_basis'; fact_version: string; policy_version: number;
   basis: Basis; include_expedite: boolean; revenue: string | null; cost: string | null;

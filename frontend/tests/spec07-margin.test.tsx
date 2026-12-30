@@ -1,10 +1,11 @@
 import { App } from 'antd';
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { MarginPage } from '../src/features/margin';
 import type { Row, Result, Policy } from '../src/features/margin/api';
+import { WorkbenchNavigationProvider } from '../src/lib/workbench-navigation';
 import type { Api } from '../src/lib/api';
 import type { PageContext } from '../src/routes/page';
 
@@ -67,4 +68,56 @@ test('未授毛利权限时不发送读请求', () => {
   render(view(context(api as Api, [])));
   expect(screen.getByText('当前账号无权查看订单毛利')).toBeVisible();
   expect(api).not.toHaveBeenCalled();
+});
+
+
+test('对照详情保留企业生效卡的入口', async () => {
+  const formal = { ...urgent, proposal_id: 44 };
+  const requested = vi.fn(async (path: string) => {
+    if (path.endsWith('/policy')) return policy;
+    if (path.endsWith('/' + urgent.order_no)) return formal;
+    if (path === '/harness/proposals/44') throw new Error('受控卡片查询');
+    const row = path.includes('include_expedite=false')
+      ? { ...urgent, include_expedite: false, margin: '54000' } : formal;
+    return { items: [row], total: 1, valid_count: 1, missing_count: 0, limit: 20, offset: 0,
+      policy_version: 1, margin: row.margin, margin_rate: row.margin_rate, breakdown: [] };
+  });
+  const user = userEvent.setup();
+  render(view(context(requested as Api, ['margin:read', 'margin:decide'])));
+  await user.click(await screen.findByRole('switch'));
+  await user.click(await screen.findByRole('button', { name: urgent.order_no }));
+  const drawer = await screen.findByRole('dialog');
+  expect(await within(drawer).findByText('企业生效卡 · 签约收入 · 分摊加急费')).toBeVisible();
+  expect(within(drawer).getByRole('link', { name: '查看待我拍板' })).toBeVisible();
+  expect(requested.mock.calls.some(([path]) => path === '/harness/proposals/44')).toBe(true);
+});
+
+test('成本草稿经页签切换及浏览器返回确认后才离开', async () => {
+  const api = vi.fn(async (path: string) => {
+    if (path.endsWith('/policy')) return policy;
+    if (path.endsWith('/' + urgent.order_no)) return urgent;
+    return { items: [urgent], total: 1, valid_count: 1, missing_count: 0, limit: 20, offset: 0,
+      policy_version: 1, margin: urgent.margin, margin_rate: urgent.margin_rate, breakdown: [] };
+  });
+  const router = createMemoryRouter([
+    { path: '/outside', element: <App><p>其他页面</p></App> },
+    { path: '/business/margin', element: <App><WorkbenchNavigationProvider>
+      <MarginPage context={context(api as Api, ['margin:read', 'margin:write'])} />
+    </WorkbenchNavigationProvider></App> },
+  ], { initialEntries: ['/outside', '/business/margin'] });
+  const user = userEvent.setup();
+  render(<RouterProvider router={router} />);
+  await user.click(await screen.findByRole('button', { name: urgent.order_no }));
+  await user.click(await screen.findByRole('button', { name: '补录成本' }));
+  const region = await screen.findByLabelText('归属区域');
+  await user.type(region, '华北');
+  await user.click(screen.getByRole('tab', { name: '变更历史' }));
+  expect(await screen.findByText('舍弃未保存的修改？')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '继续编辑' }));
+  expect(region).toHaveValue('华北');
+  await waitFor(() => expect(screen.queryByText('舍弃未保存的修改？')).not.toBeInTheDocument());
+  await act(async () => { await router.navigate(-1); });
+  expect(await screen.findByRole('button', { name: '舍弃' })).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '舍弃' }));
+  expect(await screen.findByText('其他页面')).toBeVisible();
 });

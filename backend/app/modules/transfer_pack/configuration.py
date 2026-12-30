@@ -20,15 +20,24 @@ from app.modules.rule_assets.lifecycle import stage_asset
 from app.modules.rule_assets.models import Asset, AssetVersion
 from app.modules.rule_assets.schemas import NewAsset
 from app.modules.system.models import DataScope, Permission, Role, RolePermission, utc_now
-from app.modules.transfer_pack.models import ConnectorTemplate, PortableKey
+from app.modules.transfer_pack.models import (
+    ConnectorTemplate,
+    LocalReview,
+    PortableAlias,
+    PortableKey,
+)
 from app.modules.transfer_pack.portable import (
+    aliases,
     builtin_asset,
     builtin_milestone,
     clean_asset,
     clean_metric,
     clean_milestone,
     clean_object,
+    is_role_code,
     keys,
+    opaque,
+    remember,
     role_display,
     role_template,
 )
@@ -37,6 +46,7 @@ from app.modules.transfer_pack.schemas import (
     Industry,
     IndustryConfig,
     MarginPolicyTemplate,
+    MetricTemplate,
     Milestone,
     OntologyTemplate,
     RoleTemplate,
@@ -73,7 +83,101 @@ type Config = (
 type Key = tuple[Section, str]
 
 
-BUILTIN_METRICS = [*OTC_METRIC_SPECS.values(), MARGIN_COST_METRIC]
+BUILTIN_METRICS = [
+    MetricTemplate.model_validate(item.model_dump()) for item in (*OTC_METRIC_SPECS.values(), MARGIN_COST_METRIC)
+]
+BUILTIN_FIELDS = {
+    row.code: {field.code for field in row.fields} | {"raw_doc_no"} for row in BUILTIN_OBJECTS
+}
+PENDING_SCHEMAS = {"ontology": OntologyTemplate, "metrics": MetricTemplate, "milestones": Milestone, "guides": RuleTemplate}
+
+
+def check_catalog_codes(sections: Sections) -> None:
+    def require(valid: bool) -> None:
+        if not valid:
+            raise HTTPException(422, "迁厂包只接受已批准目录或标准便携编号")
+
+    for row in sections.ontology or ():
+        if row in BUILTIN_OBJECTS:
+            continue
+        require(opaque(row.code))
+        require(all(opaque(field.code) for field in row.fields))
+        require(all(opaque(part.code) and (opaque(part.target) or part.target in BUILTIN_FIELDS)
+                    for part in row.relations))
+    for metric in sections.metrics or ():
+        if not isinstance(metric, MetricTemplate) or metric in BUILTIN_METRICS:
+            continue
+        require(opaque(metric.code) and (opaque(metric.object_code) or metric.object_code in BUILTIN_FIELDS))
+        fields = BUILTIN_FIELDS.get(metric.object_code, set())
+        for candidate in metric.candidates:
+            formula = MetricFormula.parse(candidate.expression)
+            require(opaque(candidate.code))
+            require(all(code in fields or opaque(code) for code in metric_columns(metric, formula)))
+        require(all(code in fields or opaque(code) for code in metric.dimensions))
+    for role in sections.roles or ():
+        require(is_role_code(role.code) or opaque(role.code))
+    if sections.industry:
+        for row in sections.industry.connectors:
+            require(opaque(row.code))
+
+
+def project_custom(
+    db: Session, workspace: int, objects: list[OntologyTemplate], metrics: list[MetricTemplate],
+) -> tuple[list[OntologyTemplate], list[MetricTemplate]]:
+    custom = [row for row in objects if row not in BUILTIN_OBJECTS]
+    measurements = [row for row in metrics if row not in BUILTIN_METRICS]
+    requests = {("object", row.code) for row in custom}
+    requests.update(("field", f"{row.code}:{field.code}") for row in custom for field in row.fields)
+    requests.update(("relation", f"{row.code}:{relation.code}") for row in custom for relation in row.relations)
+    requests.update(("metric", row.code) for row in measurements)
+    requests.update(("candidate", f"{row.code}:{candidate.code}") for row in measurements for candidate in row.candidates)
+    translated = aliases(db, workspace, requests)
+    fields = {row.code: {field.code: translated["field", f"{row.code}:{field.code}"] for field in row.fields}
+              for row in custom}
+    names = {row.code: row.code for row in BUILTIN_OBJECTS}
+    names.update({row.code: translated["object", row.code] for row in custom})
+    projected = {row.code: clean_object(row.model_copy(update={
+        "code": names[row.code],
+        "fields": tuple(field.model_copy(update={"code": fields[row.code][field.code]}) for field in row.fields),
+        "form_fields": tuple(fields[row.code][field] for field in row.form_fields),
+        "relations": tuple(relation.model_copy(update={
+            "code": translated["relation", f"{row.code}:{relation.code}"], "target": names[relation.target],
+        }) for relation in row.relations),
+    })) for row in custom}
+    pending = {code for code, row in projected.items() if row.needs_local_review}
+    # 依赖待补对象的定义也须留在复核队列，不能形成已启用的断链。
+    dependants: dict[str, set[str]] = defaultdict(set)
+    for row in custom:
+        for relation in row.relations:
+            dependants[relation.target].add(row.code)
+    queue = list(pending)
+    for target in queue:
+        for code in dependants[target] - pending:
+            pending.add(code)
+            queue.append(code)
+            projected[code] = clean_object(projected[code], dependency_review=True)
+
+    def metric(row: MetricTemplate) -> MetricTemplate:
+        available = fields.get(row.object_code, {code: code for code in BUILTIN_FIELDS.get(row.object_code, ())})
+        candidates = []
+        for candidate in row.candidates:
+            formula = MetricFormula.parse(candidate.expression)
+            args = ",".join(available[code] for code in (*formula.fields, formula.date_field))
+            candidates.append(candidate.model_copy(update={
+                "code": translated["candidate", f"{row.code}:{candidate.code}"],
+                "expression": f"{formula.operation}({args})",
+            }))
+        return clean_metric(row.model_copy(update={
+            "code": translated["metric", row.code], "object_code": names[row.object_code],
+            "candidates": tuple(candidates),
+            **{name: tuple(available[code] for code in getattr(row, name))
+               for name in ("dimensions", "deduplicate_by", "evidence_fields")},
+        }), dependency_review=row.object_code in pending)
+
+    return (
+        [projected.get(row.code, row) if row not in BUILTIN_OBJECTS else row for row in objects],
+        [metric(row) if row not in BUILTIN_METRICS else row for row in metrics],
+    )
 
 
 def portable(sections: Sections) -> Sections:
@@ -82,7 +186,7 @@ def portable(sections: Sections) -> Sections:
         built = {row.code: row for row in BUILTIN_OBJECTS}
         data["ontology"] = [row if built.get(row.code) == row else clean_object(row) for row in sections.ontology]
     if sections.metrics is not None:
-        data["metrics"] = [clean_metric(row) if isinstance(row, MetricSpec) and row not in BUILTIN_METRICS
+        data["metrics"] = [clean_metric(row) if isinstance(row, MetricTemplate) and row not in BUILTIN_METRICS
                            else row for row in sections.metrics]
     for name in ("rules", "guides"):
         group = getattr(sections, name)
@@ -134,12 +238,14 @@ def role_templates(db: Session, workspace: int) -> list[RoleTemplate]:
     rows = db.execute(select(Role, RolePermission.permission_code).outerjoin(RolePermission).where(
         Role.workspace_id == workspace, Role.deleted_at.is_(None),
     ).order_by(Role.code, RolePermission.permission_code))
-    roles, grants = {}, defaultdict(list)
+    roles: dict[str, Role] = {}
+    grants: dict[str, list[str]] = defaultdict(list)
     for role, code in rows:
         roles[role.code] = role
         if code is not None:
             grants[role.code].append(code)
-    return [role_template(role, grants[role.code]) for role in roles.values()]
+    names = aliases(db, workspace, {("role", code) for code in roles if not is_role_code(code)})
+    return [role_template(role, grants[code], names.get(("role", code), code)) for code, role in roles.items()]
 
 
 def ontology_templates(db: Session, workspace: int) -> list[OntologyTemplate]:
@@ -195,24 +301,31 @@ def configuration(
 ) -> Sections:
     workspace = context.selected_workspace()
     config: dict[str, Any] = {}
+    projected: list[MetricTemplate] = []
     if "industry" in sections:
-        local = {item.code: item for item in actions.definitions(db, context)}
-        for row in db.scalars(select(ConnectorTemplate).where(ConnectorTemplate.workspace_id == workspace)):
-            local.setdefault(row.code, ConnectorDefinition.model_validate(row.definition))
+        templates = db.scalars(select(ConnectorTemplate).where(ConnectorTemplate.workspace_id == workspace)).all()
+        bound = {row.bound_code for row in templates}
+        installed = [item for item in actions.definitions(db, context) if item.code not in bound]
+        portable_codes = aliases(db, workspace, {("connector", item.code) for item in installed})
+        local = {portable_codes["connector", item.code]: item.model_copy(update={"code": portable_codes["connector", item.code]})
+                 for item in installed}
+        local.update({row.code: ConnectorDefinition.model_validate(row.definition) for row in templates})
         config["industry"] = IndustryConfig(packs=BUILTIN_PACKS, connectors=sorted(
             local.values(), key=lambda item: item.code,
         ))
-    if "ontology" in sections:
-        config["ontology"] = ontology_templates(db, workspace)
-    if "metrics" in sections:
+    if sections & {"ontology", "metrics"}:
+        definitions = ontology_templates(db, workspace)
         records = db.scalars(select(MetricDefinition).where(
             MetricDefinition.workspace_id == workspace,
-        ).order_by(MetricDefinition.code, MetricDefinition.version))
+        ).order_by(MetricDefinition.code, MetricDefinition.version)) if "metrics" in sections else ()
         metrics = {(row.code, row.version): row for row in BUILTIN_METRICS}
         for row in records:
-            metrics[(row.code, row.version)] = MetricSpec.model_validate(row.definition)
-        definitions = sorted(metrics.values(), key=lambda item: (item.code, item.version))
-        metric_templates: list[MetricSpec | MarginPolicyTemplate] = list(definitions)
+            metrics[(row.code, row.version)] = MetricTemplate.model_validate(row.definition)
+        objects, projected = project_custom(db, workspace, definitions, list(metrics.values()))
+        if "ontology" in sections:
+            config["ontology"] = objects
+    if "metrics" in sections:
+        metric_templates: list[MetricTemplate | MarginPolicyTemplate] = list(projected)
         local = db.get(Policy, workspace, populate_existing=True)
         pending = db.get(PolicyDraft, workspace, populate_existing=True)
         if active := local or pending:
@@ -225,6 +338,12 @@ def configuration(
         config["milestones"] = milestone_templates(db, workspace)
     if "roles" in sections:
         config["roles"] = role_templates(db, workspace)
+    pending = set(PENDING_SCHEMAS) & sections
+    if pending:
+        for row in db.scalars(select(LocalReview).where(LocalReview.workspace_id == workspace, LocalReview.section.in_(pending))):
+            config[row.section].append(PENDING_SCHEMAS[row.section].model_validate(row.definition))
+    for name in sections - {"industry"}:
+        config[name].sort(key=lambda row: (row.code, getattr(row, "version", 1)))
     return portable(Sections.model_validate(config))
 
 
@@ -259,15 +378,19 @@ def validate_references(
     known = set(db.scalars(select(Permission.code))) if codes else set()
     if codes - known:
         raise HTTPException(422, "迁厂包引用了未登记的操作权限")
-    objects = {row.code: row for row in ontology_templates(db, workspace)}
+    objects = {row.code: row for row in BUILTIN_OBJECTS}
+    native = ontology_templates(db, workspace)
+    objects.update({row.code: row for row in native if opaque(row.code)})
+    objects.update({value.code: value for value in existing.values() if isinstance(value, OntologyTemplate)})
     objects.update({value.code: value for value in incoming.values() if isinstance(value, OntologyTemplate)})
     for key, value in incoming.items():
         if isinstance(value, OntologyTemplate):
             if value.code.startswith("raw_") or any(
-                part.target not in objects or not objects[part.target].active for part in value.relations
+                part.target not in objects or (not objects[part.target].active and not value.needs_local_review)
+                for part in value.relations
             ):
                 raise HTTPException(422, "业务对象关系引用了不可用的配置")
-        elif isinstance(value, MetricSpec) and existing.get(key) != value:
+        elif isinstance(value, MetricTemplate) and existing.get(key) != value:
             try:
                 validate_metric_definition(value)
                 target = objects[value.object_code]
@@ -276,7 +399,8 @@ def validate_references(
                 required = set(value.dimensions).union(*(
                     metric_columns(value, MetricFormula.parse(item.expression)) for item in value.candidates
                 ))
-                if not target.active or "RulableMetric" not in target.capabilities or not required <= fields:
+                if ((not target.active and not value.needs_local_review) or "RulableMetric" not in target.capabilities
+                        or not required <= fields):
                     raise ValueError("指标引用未登记配置")
             except (KeyError, ValueError):
                 raise HTTPException(422, "指标引用了不可用对象、属性或口径表达式") from None
@@ -290,17 +414,32 @@ def changes_for(
     db: Session, workspace: int, incoming: dict[Key, Config], existing: dict[Key, Config],
 ) -> tuple[list[Change], list[Change], list[JsonObject]]:
     reserved: set[Key] = set()
-    if any(key[0] == "roles" for key in incoming):
-        reserved.update(("roles", code) for code in db.scalars(select(Role.code).where(
-            Role.workspace_id == workspace, Role.deleted_at.is_not(None),
+    sections = {key[0] for key in incoming}
+    if "roles" in sections:
+        reserved.update(("roles", code) for code in db.scalars(select(Role.code).where(Role.workspace_id == workspace)))
+        reserved.update(("roles", code) for code in db.scalars(select(PortableAlias.code).where(
+            PortableAlias.workspace_id == workspace, PortableAlias.kind == "role",
         )))
+    kinds: dict[str, Section] = {"rule": "rules", "guide": "guides", "milestone": "milestones"}
+    for kind, code in db.execute(select(PortableKey.kind, PortableKey.code).where(
+        PortableKey.workspace_id == workspace, PortableKey.kind.in_([key for key, section in kinds.items() if section in sections]),
+    )):
+        reserved.add((kinds[kind], code))
+    if "ontology" in sections:
+        reserved.update(("ontology", code) for code in db.scalars(select(BusinessObject.code).where(
+            BusinessObject.workspace_id == workspace,
+        )))
+    if "metrics" in sections:
+        reserved.update(("metrics", f"{code}@{version}") for code, version in db.execute(
+            select(MetricDefinition.code, MetricDefinition.version).where(MetricDefinition.workspace_id == workspace)
+        ))
     changes, conflicts, diff = [], [], []
     for (section, code), proposed in sorted(incoming.items()):
         old = existing.get((section, code))
         if old == proposed:
             continue
         action = "conflict" if old is not None or (section, code) in reserved else "add"
-        entry = Change(section=section, code=code, action=action)
+        entry = Change(section=section, code=code, action=action, needs_local_review=bool(getattr(proposed, "needs_local_review", False)))
         (changes if action == "add" else conflicts).append(entry)
         diff.append({
             **entry.model_dump(mode="json"),
@@ -315,7 +454,23 @@ def add_configuration(
 ) -> None:
     workspace, actor = context.selected_workspace(), context.user_id
     assert actor is not None
-    selected = [incoming[(change.section, change.code)] for change in changes]
+    pending = [change for change in changes if change.needs_local_review]
+    if pending:
+        db.execute(insert(LocalReview), [
+            {"workspace_id": workspace, "section": change.section, "code": change.code,
+             "definition": incoming[(change.section, change.code)].model_dump(mode="json")} for change in pending
+        ])
+    selected = [incoming[(change.section, change.code)] for change in changes if not change.needs_local_review]
+    imported_aliases = {("role", item.code, item.code) for item in selected if isinstance(item, RoleTemplate) and opaque(item.code)}
+    for item in selected:
+        if isinstance(item, OntologyTemplate):
+            imported_aliases.add(("object", item.code, item.code))
+            imported_aliases.update(("field", f"{item.code}:{field.code}", field.code) for field in item.fields)
+            imported_aliases.update(("relation", f"{item.code}:{relation.code}", relation.code) for relation in item.relations)
+        elif isinstance(item, MetricSpec):
+            imported_aliases.add(("metric", item.code, item.code))
+            imported_aliases.update(("candidate", f"{item.code}:{candidate.code}", candidate.code) for candidate in item.candidates)
+    remember(db, workspace, imported_aliases)
 
     # 批量新增岗位及操作码。指定部门的岗位先停用，等待目标厂重新选择部门。
     roles = [item for item in selected if isinstance(item, RoleTemplate)]
@@ -339,14 +494,14 @@ def add_configuration(
         ]).tuples().all())
         db.execute(insert(ObjectVersion), [
             {"object_id": object_ids[item.code], "version": 1, "actor_id": actor,
-             "definition": item.model_dump(mode="json", exclude={"code"})}
+             "definition": item.model_dump(mode="json", exclude={"code", "needs_local_review"})}
             for item in ontology
         ])
     metrics = [item for item in selected if isinstance(item, MetricSpec)]
     if metrics:
         db.execute(insert(MetricDefinition), [
             {"workspace_id": workspace, "code": item.code, "version": item.version,
-             "actor_id": actor, "definition": item.model_dump(mode="json")}
+             "actor_id": actor, "definition": item.model_dump(mode="json", exclude={"needs_local_review"})}
             for item in metrics
         ])
     milestones = [item for item in selected if isinstance(item, Milestone)]
@@ -363,7 +518,7 @@ def add_configuration(
         ])
     for value in selected:
         if isinstance(value, RuleTemplate):
-            asset = stage_asset(db, workspace, actor, NewAsset.model_validate(value.model_dump(exclude={"code"})), utc_now())
+            asset = stage_asset(db, workspace, actor, NewAsset.model_validate(value.model_dump(exclude={"code", "needs_local_review"})), utc_now())
             db.add(PortableKey(workspace_id=workspace, kind=value.kind, native_id=asset.id, code=value.code))
         elif isinstance(value, ConnectorDefinition):
             db.add(ConnectorTemplate(workspace_id=workspace, code=value.code,

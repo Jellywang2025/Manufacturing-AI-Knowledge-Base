@@ -12,6 +12,7 @@ depends_on = None
 _TABLES = (
     "margin_policy", "margin_policy_draft", "margin_revenue_source", "margin_cost", "margin_snapshot", "margin_history",
     "transfer_pack_record", "transfer_connector_template", "transfer_portable_key",
+    "transfer_portable_alias", "transfer_local_review",
 )
 
 
@@ -84,6 +85,11 @@ def upgrade() -> None:
     op.create_table(
         "margin_snapshot", _workspace(primary_key=True), _order(primary_key=True),
         sa.Column("period", sa.Date(), primary_key=True), *_components(),
+        sa.Column("contract_key", sa.String(120), nullable=False),
+        sa.Column("signer_id", sa.Integer(), sa.ForeignKey("sys_user.id"), nullable=False),
+        sa.Column("sealed_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("witness", sa.String(64), nullable=False),
+        sa.Column("evidence_rows", sa.JSON(), nullable=False),
         sa.Column("contract", sa.BigInteger()),
         sa.Column("invoice", sa.BigInteger()),
         sa.Column("received", sa.BigInteger()),
@@ -123,6 +129,23 @@ def upgrade() -> None:
         sa.Column("native_id", sa.Integer(), primary_key=True),
         sa.Column("code", sa.String(80), nullable=False),
         sa.UniqueConstraint("workspace_id", "kind", "code"),
+    )
+
+    op.create_table(
+        "transfer_portable_alias", _workspace(primary_key=True),
+        sa.Column("kind", sa.String(16), primary_key=True),
+        sa.Column("local_key", sa.String(160), primary_key=True),
+        sa.Column("code", sa.String(80), nullable=False),
+        sa.UniqueConstraint("workspace_id", "kind", "code"),
+    )
+    op.create_table(
+        "transfer_local_review", _workspace(primary_key=True),
+        sa.Column("section", sa.String(16), primary_key=True),
+        sa.Column("code", sa.String(80), primary_key=True),
+        sa.Column("definition", sa.JSON(), nullable=False),
+        sa.Column("bound_id", sa.Integer()),
+        sa.Column("bound_witness", sa.String(64)),
+        sa.UniqueConstraint("workspace_id", "section", "bound_id"),
     )
 
 
