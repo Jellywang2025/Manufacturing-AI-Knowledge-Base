@@ -106,7 +106,8 @@ async function discardPrompt() {
   const title = await screen.findByText('舍弃未保存的修改？', { selector: '.ant-modal-confirm-title' });
   const dialog = title.closest<HTMLElement>('[role="dialog"]')!;
   await waitFor(() => {
-    if (!dialog.contains(document.activeElement)) finishMotion(dialog);
+    // 弹窗刚挂载就已拿到焦点。jsdom 不会为仍透明的入场动画发送结束事件。
+    if (dialog.matches('.ant-zoom-appear-active, .ant-zoom-enter-active')) finishMotion(dialog);
     expect(title).toBeVisible();
   });
   return dialog;
