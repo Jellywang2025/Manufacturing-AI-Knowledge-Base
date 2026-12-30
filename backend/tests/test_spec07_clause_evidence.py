@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from app.modules.exploration.documents import PAYMENT, anchors_for, requested_terms
+from app.modules.exploration.documents import PAYMENT, anchors_for, declared_ids, requested_terms
 from app.modules.exploration.planning import Plan, Route
 from app.modules.knowledge.qa_material import Source
 from app.modules.knowledge.review_types import RecognitionPage
@@ -27,11 +27,44 @@ def test_conflicting_title_cannot_supply_a_clause(filename: str, identity: str) 
     assert not request.matches(filename, identity + "\n违约金按日计收。")
 
 
+@pytest.mark.parametrize("number", [
+    "PACT-001a", "PACT-001A", "PACT-001-Rev2", "PACT-001_rev2", "PACT-001.2", "PACT-001/a",
+    "xPACT-001", "X-PACT-001", "2026-PACT-001", "pact-001", "PACT-001ａ", "PACT-001－B",
+    "PACT-001a-03", "PACT-001a_b.02", "PACT-001#2",
+])
+def test_complete_identifier_in_query_original_filename_and_index(number: str) -> None:
+    [base] = requested_terms("查PACT-001的违约金条款", PLAN)
+    [specific] = requested_terms(f"查{number}的违约金条款", PLAN)
+    body = "违约金按日计收。"
+    assert specific.keys == {number}
+    assert specific.matches(f"{number}.md", body)
+    assert not specific.matches("PACT-001.md", body)
+    assert not base.matches(f"{number}.md", body)
+    for line in (number, f"# {number} 违约金条款", f"合同编号：{number}", f"协议号 {number}"):
+        text = f"{line}\n{body}"
+        assert declared_ids([line]) == {number}
+        assert specific.matches("附件.md", text)
+        assert not base.matches("附件.md", text)
+        assert not base.matches("PACT-001.md", text)
+        assert not base.matches("PACT-001.md", body, original_ids=declared_ids([line]))
+
+
+@pytest.mark.parametrize("question", [
+    "查 PACT-001a，给我违约金条款", "合同编号 PACT-001a，引用违约金条款", "违约金条款，合同号是 PACT-001a",
+])
+def test_number_in_a_separate_phrase_still_constrains_the_document(question: str) -> None:
+    [request] = requested_terms(question, PLAN)
+    assert request.keys == {"PACT-001a"}
+    assert not request.matches("PACT-001.md", "违约金按日计收。")
+    assert request.matches("PACT-001a.md", "违约金按日计收。")
+
+
 def test_number_and_subject_survive_presentation_request() -> None:
     [subject] = requested_terms("查 TERMS 约定的付款节点，给我正式条款。", PLAN)
     assert subject.keys == {"TERMS"} and subject.topics == [PAYMENT]
     assert subject.matches("TERMS-PRIVATE.md", "# TERMS 付款节点\n验收后付款。")
     assert not subject.matches("TERMS-001.md", "# TERMS 付款节点\n验收后付款。")
+    assert not subject.matches("TERMS-SALE.md", "# TERMS 付款节点\n验收后付款。")
     assert not subject.matches("OTHER.md", "# TERMS 付款节点\n验收后付款。")
     assert not subject.matches("TERMS.md", "验收后付款。", original_ids=frozenset({"OTHER"}))
     [contract] = requested_terms("查 PACT-001 的违约金条款", PLAN)

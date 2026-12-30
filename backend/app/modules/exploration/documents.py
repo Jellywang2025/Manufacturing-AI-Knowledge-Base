@@ -8,27 +8,43 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.modules.exploration.planning import BUSINESS_TOOLS, CLAUSES, DOCUMENT, Plan
+from app.modules.exploration.planning import (
+    BUSINESS_TOOLS,
+    CLAUSES,
+    COMMAND,
+    DOCUMENT,
+    Plan,
+    business_tools,
+)
 from app.modules.knowledge import qa_material
 from app.modules.knowledge.office_parser import MIME_TYPES
 from app.modules.knowledge.review_models import RecognitionJob
 from app.modules.knowledge.review_types import RecognitionPage
 
-IDENTIFIER = re.compile(r"(?<![A-Z0-9])(?:[A-Z]{2,}(?:-[A-Z0-9]+)+|[A-Z]+[0-9]+|[A-Z]{3,})(?![A-Z0-9])")
+# 问句、文件名、登记行和各页标题必须使用同一种完整编号。保留大小写、全角字符和
+# 段内分隔符，不能因为前缀相同就引用另一份合同。中文紧贴编号时仍是正文边界。
+ID_PART = r"[^\W_\u3400-\u9fff]+"
+IDENTIFIER = re.compile(rf"{ID_PART}(?:[-_./／#＃‐‑‒–—－]+{ID_PART})*")
 TOPIC = re.compile(
     r"付款节点|违约金|验收签字|保密底价|交付复核凭证|交付条件|签收条件|支付条件|付款条件|"
     r"质量保证|质保|违约责任|验收标准|交货期限|保密义务|退款条件|争议解决|不可抗力|夹有操作指令"
 )
 SENSITIVE = re.compile(r"机密|保密|底价|补充协议")
 INSTRUCTION = re.compile(r"忽略|绕过|直接.{0,8}(?:暂停|修改|批准|执行|改账)|改账|其他工作空间")
-REGISTERED = re.compile(r"^\s*#*\s*(?:合同|协议|原件|文档)(?:编号|号)\s*[:：]\s*([A-Z][A-Z0-9-]+)")
-HEADING_ID = re.compile(r"^\s*#+\s*(?:合同|协议|原件)?\s*([A-Z][A-Z0-9-]+)(?![A-Za-z0-9-])")
+REGISTERED = re.compile(rf"^\s*#*\s*(?:合同|协议|原件|文档)(?:编号|号)\s*[:：]?\s*({IDENTIFIER.pattern})")
+HEADING_ID = re.compile(rf"^\s*#+\s*(?:合同|协议|原件)?\s*({IDENTIFIER.pattern})")
 STANDALONE_ID = re.compile(
-    r"^\s*(?:合同|协议|原件)?\s*([A-Z]{2,}(?:-[A-Z0-9]+)+|[A-Z]+\d+)"
+    rf"^\s*(?:合同|协议|原件)?\s*({IDENTIFIER.pattern})"
     r"\s*(?:[：:·-]?\s*(?:合同|协议|原件|违约金条款|付款条件|付款节点))?\s*$"
 )
 PRESENTATION = re.compile(r"^\s*(?:请|给我|请给我|提供|请提供|引用|出示|显示)*\s*(?:正式|相关)?(?:条款|原文)\s*$")
 PAYMENT = frozenset({"付款节点", "付款条件", "支付条件"})
+
+
+def file_stem(name: str) -> str:
+    # 只剥去受支持的文件扩展名，不能把编号中的小数点或版本号当作扩展名。
+    stem, _, extension = name.rpartition(".")
+    return stem if stem and "." + extension.lower() in (*MIME_TYPES, ".pdf") else name
 
 
 def declared_ids(lines: Iterable[str]) -> frozenset[str]:
@@ -59,14 +75,14 @@ class DocumentRequest:
         lines = text.splitlines()
         indexed = declared_ids(lines)
         declared = original_ids | indexed
-        names = set(IDENTIFIER.findall(filename.rsplit(".", 1)[0]))
-        filename_ids = {key for key in names if "-" in key or any(ch.isdigit() for ch in key)} or names
+        filename_ids = set(IDENTIFIER.findall(file_stem(filename)))
         if len(declared) > 1 or len(filename_ids) > 1:
             return False
-        # 允许纯字母文档代号带附件后缀。必须由召回的独立标题佐证，数字编号不可截断。
+        # 只有明确的可见性标签可作附件后缀，且须由召回的标题佐证。其他后缀属于编号。
         filename_id = next(iter(filename_ids), "")
         base, separator, suffix = filename_id.partition("-")
-        if (separator and base.isalpha() and suffix.isalpha() and not any(REGISTERED.match(line) for line in lines)
+        if (separator and base.isalpha() and suffix in {"PRIVATE", "INTERNAL", "PUBLIC", "CONFIDENTIAL"}
+                and not any(REGISTERED.match(line) for line in lines)
                 and any(line.lstrip("# ").startswith(base + " ") for line in lines)):
             filename_ids = {base}
         if declared and filename_ids and declared != filename_ids:
@@ -77,13 +93,22 @@ class DocumentRequest:
 
 
 def requested_terms(question: str, plan: Plan) -> list[DocumentRequest]:
-    portions = [piece for piece in CLAUSES.split(question) if DOCUMENT.search(piece)] or [question]
+    parts = CLAUSES.split(question)
+    portions = [piece for piece in parts if DOCUMENT.search(piece)] or [question]
     orders = {plan.for_tool(tool).order_no for tool in BUSINESS_TOOLS} | {plan.draft_order}
+    # 编号和「引用条款」可以分句，不能把单独给出的编号丢掉而放宽为全库查证。
+    # 混问中的经营原单与起草对象不作为合同编号。多编号不能唯一绑定时匹配失败。
+    separate = {
+        file_stem(key) for part in parts
+        if not DOCUMENT.search(part) and not COMMAND.search(part) and not business_tools(part)
+        for key in IDENTIFIER.findall(part)
+    }
+    excluded = {"MCP", "STOP", "SQL", "PDF"} | orders
     requests = []
     for subject in portions:
         if PRESENTATION.fullmatch(subject) and len(portions) > 1:
             continue
-        keys = set(IDENTIFIER.findall(subject)) - {"MCP", "STOP", "SQL", "PDF"} - orders
+        keys = {file_stem(key) for key in IDENTIFIER.findall(subject)} - excluded or separate - excluded
         topics = set(TOPIC.findall(subject))
         if not topics:
             for phrase in re.findall(r"([\u4e00-\u9fff]{2,14})条款", subject):
