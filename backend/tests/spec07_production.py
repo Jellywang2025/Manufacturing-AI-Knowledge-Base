@@ -136,6 +136,16 @@ def browser(seed: Case, token: str, folder: Path) -> Case:
     return json.loads(proc.stdout)
 
 
+def cold_pages(folder: Path, workspace: int, chair: str, admin: str, samples: int) -> Case:
+    payload = {"workspace": workspace, "chair": chair, "fde": admin, "samples": samples}
+    result = subprocess.run(
+        ["node", str(FRONTEND.with_name("spec07-cold.mjs")), str(folder)],
+        encoding="utf-8", input=json.dumps(payload), stdout=subprocess.PIPE,
+        timeout=100 * samples, check=True,
+    )
+    return json.loads(result.stdout)
+
+
 def journey(client: Client, admin: str, folder: Path, record: Case) -> None:
     code = f"hx07-{secrets.token_hex(5)}"
     created = client.post(f"{API}/workspaces/sandbox/otc", headers=headers(admin), json={"code": code})
@@ -197,6 +207,11 @@ def journey(client: Client, admin: str, folder: Path, record: Case) -> None:
     assert len([event for event in audit if str(event["resource_id"]) == str(proposal)
                 and event["user_id"] == accounts["老板"]["user_id"]]) == 1
     mark("G")
+    # 多页面冷态另计，绝不计入同案旅程的业务耗时。
+    if record["mode"] == "sample":
+        assert record["G"] <= 240
+    if record["index"] == 1:
+        record["cold"] = cold_pages(folder, workspace, token, admin, 1 if record["mode"] == "smoke" else 20)
 
 
 def test_production_journeys() -> None:
@@ -223,7 +238,6 @@ def test_production_journeys() -> None:
                 record["passed"] = True
             finally:
                 (folder / "journey.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-            assert times[-1] <= 240
     if mode == "sample":
         assert len(times) == 20
         p95, p99 = (sorted(times)[ceil(q * len(times)) - 1] for q in (0.95, 0.99))

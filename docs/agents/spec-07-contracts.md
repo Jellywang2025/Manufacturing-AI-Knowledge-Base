@@ -33,6 +33,10 @@
 
 ### 目标能力与协议夹具
 
+**通知网关换凭据的证据增量（2026-12-30）**。同一受信 HTTPS 网关可能托管多家工厂，同名接收人和同一外部号不能证明同一副作用域。网关用当前业务凭据认证，`GET /makb/capabilities` 应答顶层的 `credential_scope` 给出非空 `account_id` 与 `idempotency_domain`。两者必须由网关按所认证身份给出，配置、请求字段或仅凭本地令牌摘要无法替代。不得把业务凭据转发给其他原点或跟随重定向。
+
+首次派发记录受信范围。M6 按原号查证、重新拍板和单步补办均应核对原作用域、网关、目标、操作与外部号。允许同租户、同幂等域的合法换钥。缺证、任一域不一致或无法独立绑定时，禁止跨凭据接续，不能把另一家工厂的「未发生」当作本单的补办依据。原单状态及已确认的回执必须保留。验收需分别使用两份独立远端存储和同一存储的换钥正例。
+
 `POST /connectors/{id}/verify` 成功返回同形连接器信息，未核验能力时 409。测试通过外部 HTTP 传输模拟最小目标环境。飞书沿用 tenant_access_token 和 records/search，新增 records 使用稳定 client_token，响应 `data.record` 至少含 record_id、last_modified_time、fields。金蝶使用 `DynamicFormService.Draft.common.kdsvc` 及 `DynamicFormService.ExecuteBillQuery.common.kdsvc`，按唯一外部号查证，必须核对业务层成功及暂存状态。配置的目标集成网关可在同一受信目标提供只读能力核验 `GET /makb/capabilities`，返回 `{account_id,form_id,external_key_field,draft_only,unique_external_key,can_verify_unposted}`，三个能力必须同时为真且绑定当前身份与目标。此路径是项目约定的隔离适配契约，不能假设厂商原生提供。无目标授权证明时不尝试写入。飞书与金蝶请求不得转发凭据到其他目标。测试须记录实际请求和响应形状，绝不在业务接口接受调用人自报的核验结论。
 
 ## #61 毛利与单厂迁移
