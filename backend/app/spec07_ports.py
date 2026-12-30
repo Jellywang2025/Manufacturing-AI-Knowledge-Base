@@ -38,6 +38,10 @@ class Echo:
 
 
 class ActionsPort(Protocol):
+    def bound(
+        self, db: Session, workspace_id: int, datasource_id: int, datasource_version: int,
+    ) -> bool: ...
+
     def definitions(
         self, db: Session, context: PermissionContext,
     ) -> list[ConnectorDefinition]: ...

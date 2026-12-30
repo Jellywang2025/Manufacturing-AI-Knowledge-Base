@@ -402,7 +402,7 @@ def _sync_source(
     try:
         grid, advance = sources.read_source(
             settings, source, payload, start, local_fixture=context.is_fde_admin,
-            end=through, empty=empty,
+            end=through, empty=empty, app=request.app,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
