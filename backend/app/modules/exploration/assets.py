@@ -311,7 +311,10 @@ async def run_monitor(
     if row.kind != "monitor" or row.status != "active":
         raise HTTPException(409, "监控卡片当前未启用")
     # 时间筛选按本次业务日更新，固定参数仍须经过原授权。
-    form, plan = saved_input(row, business_date())
+    try:
+        form, plan = saved_input(row, business_date())
+    except ValueError:
+        raise HTTPException(409, "保存的查证路径不完整，请重新查证并保存") from None
     exploration = service(request)
     # 已保存路径内没有命令工具，重跑也不能恢复被剔除的草案或待办。
     authority = WebAuthority.capture(context)

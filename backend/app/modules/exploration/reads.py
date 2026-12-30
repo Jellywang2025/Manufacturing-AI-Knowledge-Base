@@ -58,8 +58,8 @@ LIMIT = 15
 MAX_SCOPE_KEYS = 5000
 
 
-class ScopeTooWide(ValueError):
-    """需要用明确地区或原单缩小所问范围。"""
+class ScopeTooWide(Exception):
+    """按子意图处理的业务限额，不是落仓目录或读取参数错误。"""
 
 RESTRICTED = "当前授权范围内无法核验所问资料或原单。"
 MISSING = "当前资料不足，补齐业务依据后可重新查证。"
@@ -729,6 +729,8 @@ def business_read(
             try:
                 read_otc(db, context, replace(plan, route=subquery), part)
             except ScopeTooWide:
+                part.metrics.clear()
+                part.evidence.clear()
                 part.missing = True
                 part.limitations.append("当前范围超过单轮查证上限，请增加地区、月份或原单条件。")
             if part.restricted:

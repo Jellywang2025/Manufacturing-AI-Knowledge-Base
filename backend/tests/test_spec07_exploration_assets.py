@@ -425,15 +425,74 @@ def test_cleaned_logout_tombstone_does_not_restore_expired_monitor(site: Site) -
     assert observations.json()["authorization"] == AUTH_REQUIRED and observations.json()["items"] == []
 
 
-def test_unfiltered_delivery_stops_at_the_same_order_bound(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("question", ["查全厂订单数量和已交付量", "查全厂回款和未收金额"])
+def test_unfiltered_query_stops_at_the_same_scope_bound(
+    site: Site, monkeypatch: pytest.MonkeyPatch, question: str,
+) -> None:
     from app.modules.exploration import reads
 
     monkeypatch.setattr(reads, "MAX_SCOPE_KEYS", 1)
-    response = site.client.post(QUERY, headers=site.sign_in("老板"),
-                                json=site.question("查全厂订单数量和已交付量"))
+    response = site.client.post(QUERY, headers=site.sign_in("老板"), json=site.question(question))
     assert response.status_code == 200, response.json().get("detail")
-    assert response.json()["status"] == "missing"
-    assert not response.json()["evidence"] and not response.json()["metrics"]
+    answer = response.json()
+    assert answer["status"] == "missing"
+    assert answer["guidance"]["type"] == "data_gap"
+    assert any("请增加地区、月份或原单条件" in note for note in answer["limitations"])
+    assert not answer["evidence"] and not answer["metrics"] and not answer["follow_up"]
+
+
+def test_mixed_query_retains_only_the_in_scope_order_when_cash_is_too_wide(
+    site: Site, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.exploration import reads
+
+    chair = site.sign_in("老板")
+    order_question = f"查 {ORDER} 订单数量和已交付量"
+    baseline = site.client.post(QUERY, headers=chair, json=site.question(order_question))
+    assert_status(baseline, 200)
+    verified = baseline.json()
+    assert verified["metrics"] and verified["evidence"]
+    monkeypatch.setattr(reads, "MAX_SCOPE_KEYS", 1)
+    mixed = site.client.post(QUERY, headers=chair, json=site.question(f"查全厂回款和未收金额；{order_question}"))
+    assert mixed.status_code == 200, mixed.json().get("detail")
+    answer = mixed.json()
+    assert answer["status"] == "partial"
+    assert answer["metrics"] == verified["metrics"] and answer["evidence"] == verified["evidence"]
+    assert any("请增加地区、月份或原单条件" in note for note in answer["limitations"])
+
+
+def test_empty_order_and_department_scopes_do_not_fall_back_to_company_totals(site: Site) -> None:
+    chair = site.sign_in("老板")
+    create_department(site.client, site.admin, "华南")
+    for question in ("查 SO-NO-MATCH-99 的订单数量及已交付量", "请核华南本月回款和未收"):
+        response = site.client.post(QUERY, headers=chair, json=site.question(question))
+        assert_status(response, 200)
+        answer = response.json()
+        assert answer["status"] in {"missing", "restricted"}
+        assert not answer["metrics"] and not answer["evidence"] and not answer["follow_up"]
+
+
+def test_monitor_with_missing_tool_scope_requires_a_new_verified_path(site: Site) -> None:
+    chair = site.sign_in("老板")
+    query = site.question(f"查全厂回款；查 {ORDER} 订单数量和已交付量")
+    initial = site.client.post(QUERY, headers=chair, json=query)
+    assert_status(initial, 200)
+    saved = site.client.post(ASSETS, headers=chair, json={
+        "kind": "monitor", "title": "回款与定向交付", "follow_up": initial.json()["follow_up"],
+    })
+    assert_status(saved, 201)
+    asset_id = saved.json()["id"]
+    with site.app.state.session_factory.begin() as db:
+        asset = db.get(ExplorationAsset, asset_id)
+        scopes = dict(asset.path["scopes"])
+        assert scopes["delivery"]["order_no"] == ORDER
+        del scopes["delivery"]
+        asset.path = dict(asset.path, scopes=scopes)
+    rerun = site.client.post(f"{ASSETS}/{asset_id}/run", headers=chair)
+    assert_status(rerun, 409)
+    observations = site.client.get(f"{ASSETS}/{asset_id}/observations", headers=chair)
+    assert_status(observations, 200)
+    assert not observations.json()["items"]
 
 
 def test_margin_preview_refusal_preserves_the_cash_plan(site: Site) -> None:
