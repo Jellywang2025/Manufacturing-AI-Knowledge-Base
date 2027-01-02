@@ -1,7 +1,14 @@
 from datetime import datetime
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from app.modules.knowledge.models import Access, Scope, Status
 from app.modules.system.schemas import Id, Input, Label
@@ -70,6 +77,12 @@ class UploadInput(AccessInput):
 
 class DocumentStatusInput(Input):
     status: Status
+
+
+class DocumentPurposeInput(Input):
+    purpose: Literal["general", "contract"]
+    version: Label
+    reviewed: StrictBool
 
 
 class DocumentView(BaseModel):

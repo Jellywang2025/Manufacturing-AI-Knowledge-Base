@@ -15,12 +15,13 @@ from urllib3.exceptions import HTTPError
 from app.core.policy import PermissionContext, WebContext, require_web_permission
 from app.infra.db import Database
 from app.infra.minio_client import StorageProvider
-from app.modules.knowledge import preview, service
+from app.modules.knowledge import preview, purpose, service
 from app.modules.knowledge.document_acl_service import stage_document_acl
 from app.modules.knowledge.models import Access, Document, Space, SpaceMember, Status
 from app.modules.knowledge.permissions import DOWNLOAD, MANAGE, READ, UPLOAD, space_condition
 from app.modules.knowledge.schemas import (
     AccessInput,
+    DocumentPurposeInput,
     DocumentStatusInput,
     DocumentView,
     MembershipView,
@@ -257,6 +258,17 @@ def update_document_status(
 ) -> None:
     service.change_lifecycle(
         db, context, document_id, status=form.status,
+        authorize=partial(current_web_authority, request, db, context, credentials),
+    )
+
+
+@router.put("/documents/{document_id}/purpose", status_code=204)
+def document_purpose(
+    document_id: Id, form: DocumentPurposeInput, request: Request,
+    context: WebContext, db: Database, credentials: Bearer,
+) -> None:
+    purpose.register(
+        db, context, document_id, form,
         authorize=partial(current_web_authority, request, db, context, credentials),
     )
 

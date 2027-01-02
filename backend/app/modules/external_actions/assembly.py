@@ -10,7 +10,7 @@ from app.modules.external_actions.connectors import router as connectors_router
 from app.modules.external_actions.models import Connector, Step
 from app.modules.external_actions.reconcile import router as reconcile_router
 from app.modules.external_actions.runs import router as runs_router
-from app.modules.external_actions.schemas import TEMPLATES
+from app.modules.external_actions.schemas import TEMPLATES, FieldType
 from app.modules.external_actions.stops import ExternalStops
 from app.modules.ingestion.models import Datasource
 from app.spec07_ports import ConnectorDefinition, Echo
@@ -27,6 +27,7 @@ PERMISSIONS = {
 
 AUDIT_ACTIONS = {
     "external.denied": "拦截受控外部动作",
+    "external.ledger.unavailable": "台账来源完整性暂无法核实",
     "external.control.updated": "修改外部动作放权与熔断",
     "external.grant.created": "登记外部动作额度授权",
     "external.grant.revoked": "撤销外部动作额度授权",
@@ -53,6 +54,14 @@ AUDIT_ACTIONS = {
 
 
 class ExternalActions:
+    def template_fields(
+        self, db: Session, context: PermissionContext,
+    ) -> dict[str, dict[str, FieldType]]:
+        """空白厂也可校验安装包支持的字段，实例绑定仍按本厂配置核对。"""
+        if not context.is_fde_admin:
+            return {}
+        return {kind: dict(template.fields) for kind, template in TEMPLATES.items()}
+
     def definitions(self, db: Session, context: PermissionContext) -> list[ConnectorDefinition]:
         if not context.is_fde_admin:
             return []

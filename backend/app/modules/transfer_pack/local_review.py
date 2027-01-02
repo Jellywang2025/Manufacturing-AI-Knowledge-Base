@@ -6,7 +6,7 @@ from json import dumps
 
 from fastapi import HTTPException
 from pydantic import JsonValue
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -17,10 +17,20 @@ from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.metric_models import MetricCard, MetricDefinition, MetricVersion
 from app.modules.ontology.object_models import BusinessObject, ObjectVersion
 from app.modules.ontology.object_service import ScopedDefinition
+from app.modules.rule_assets.access import (
+    deferred_guide,
+    exploration_guide_titles,
+    join_exploration_guide_titles,
+    shared_title,
+)
 from app.modules.rule_assets.models import Asset, AssetVersion
 from app.modules.rule_assets.schemas import GuideContent
 from app.modules.system.service import audit
-from app.modules.transfer_pack.configuration import BUILTIN_FIELDS
+from app.modules.transfer_pack.configuration import (
+    BUILTIN_FIELDS,
+    available_reviews,
+    deferred_review,
+)
 from app.modules.transfer_pack.models import LocalReview, PortableAlias
 from app.modules.transfer_pack.schemas import (
     MetricTemplate,
@@ -107,19 +117,21 @@ def approved_targets(
             target,
         ) for target in directory.by_id.values() if identifiers is None or target.id in identifiers}
     if section == "guides":
-        query = select(Asset.id, Asset.title, Asset.object_type, Asset.active_version, AssetVersion.content).join(
+        titles = exploration_guide_titles(workspace)
+        name = shared_title(Asset.title, titles)
+        query = select(Asset.id, name, Asset.object_type, Asset.active_version, AssetVersion.content).join(
             AssetVersion,
         ).where(
             Asset.workspace_id == workspace, Asset.kind == "guide", Asset.status == "active",
-            Asset.active_version == AssetVersion.version,
+            Asset.active_version == AssetVersion.version, ~deferred_guide(),
         )
         if identifiers is not None:
             query = query.where(Asset.id.in_(identifiers))
         if search:
-            query = query.where(Asset.title.icontains(search, autoescape=True))
+            query = query.where(name.icontains(search, autoescape=True))
         return {identifier: Target(identifier, title, witness(version, content),
                                    (risk, tuple(step.phase for step in GuideContent.model_validate(content).steps)))
-                for identifier, title, risk, version, content in db.execute(query)}
+                for identifier, title, risk, version, content in db.execute(join_exploration_guide_titles(query, titles))}
     if section == "milestones":
         query = select(ChecklistItem).where(ChecklistItem.workspace_id == workspace, ~ChecklistItem.deletion_pending)
         if identifiers is not None:
@@ -322,11 +334,27 @@ def as_item(row: LocalReview, targets: dict[int, Target], directory: ObjectDirec
             "occupied_id": row.bound_id, "version": row.version, "status": "bound" if valid else "pending"}
 
 
-def review_page(db: Session, initial: PermissionContext, *, limit: int, offset: int) -> JsonObject:
+def review_page(
+    db: Session, initial: PermissionContext, *, limit: int, offset: int, release_only: bool = False,
+) -> JsonObject:
     workspace = workspace_for(WebAuthority.capture(initial).recheck(db))
-    query = select(LocalReview).where(LocalReview.workspace_id == workspace)
+    query = available_reviews(workspace)
+    if release_only:
+        query = select(LocalReview).where(
+            LocalReview.workspace_id == workspace, deferred_review(), LocalReview.bound_id.is_not(None),
+        )
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-    rows = db.scalars(query.order_by(LocalReview.section, LocalReview.code).offset(offset).limit(limit)).all()
+    page = query.order_by(LocalReview.section, LocalReview.code).offset(offset).limit(limit)
+    if release_only:
+        rows_to_release = db.execute(page.with_only_columns(
+            LocalReview.section, LocalReview.code, LocalReview.version, LocalReview.bound_id,
+        ))
+        return {"items": [
+            {"section": section, "code": code, "version": version, "target_id": target}
+            for section, code, version, target in rows_to_release
+        ], "total": total, "limit": limit, "offset": offset}
+
+    rows = db.scalars(page).all()
     directory = object_directory(db, workspace) if any(
         row.bound_id is not None and row.section in {"ontology", "metrics"} for row in rows
     ) else None
@@ -362,16 +390,31 @@ def candidate_view(
     return view
 
 
+def current_review(
+    db: Session, workspace: int, section: ReviewSection, code: str, *, releasing: bool = False,
+) -> tuple[LocalReview, bool]:
+    deferred = deferred_review()
+    visible = or_(~deferred, LocalReview.bound_id.is_not(None)) if releasing else ~deferred
+    query = select(LocalReview, deferred).where(
+        LocalReview.workspace_id == workspace, LocalReview.section == section, LocalReview.code == code, visible,
+    )
+    result = db.execute(query.execution_options(populate_existing=True)).one_or_none()
+    if result is None:
+        raise HTTPException(404, "没有找到待补的本地配置")
+    return result[0], result[1]
+
+
 def review_detail(
     db: Session, initial: PermissionContext, section: ReviewSection, code: str, *, limit: int, offset: int, search: str,
 ) -> JsonObject:
     workspace = workspace_for(WebAuthority.capture(initial).recheck(db))
-    row = db.get(LocalReview, (workspace, section, code), populate_existing=True)
-    if row is None:
-        raise HTTPException(404, "没有找到待补的本地配置")
+    row, _ = current_review(db, workspace, section, code)
     directory = object_directory(db, workspace) if section in {"ontology", "metrics"} else None
     targets = approved_targets(db, workspace, section, search=search, directory=directory)
-    occupied = {key: item_code for key, item_code in db.execute(select(LocalReview.bound_id, LocalReview.code).where(
+    # 唯一约束也覆盖延期复核的占用，候选只显示中性提示。
+    occupied = {key: item_code for key, item_code in db.execute(select(
+        LocalReview.bound_id, case((deferred_review(), "历史复核项"), else_=LocalReview.code),
+    ).where(
         LocalReview.workspace_id == workspace, LocalReview.section == section, LocalReview.code != code,
         LocalReview.bound_id.is_not(None),
     ))}
@@ -397,9 +440,7 @@ def bind_review(
     configuration_lock(db, workspace)
     guard_native_writers(db, {section})
     actor = fresh(db, initial)
-    row = db.get(LocalReview, (workspace, section, code), populate_existing=True)
-    if row is None:
-        raise HTTPException(404, "没有找到待补的本地配置")
+    row, deferred = current_review(db, workspace, section, code, releasing=plan is None)
     version = plan.review_version if plan is not None else expected_version
     if version is None:
         raise HTTPException(422, "缺少复核单版本，请重新读取")
@@ -412,6 +453,8 @@ def bind_review(
             row.version += 1
             audit(db, actor.user_id, workspace, "transfer.local_review_unbound",
                   after={"section": section, "code": code, "previous_target_id": previous})
+        if deferred:
+            return {"version": row.version, "released": True}
         return as_item(row, {}, None)
     directory = object_directory(db, workspace) if section in {"ontology", "metrics"} else None
     targets = approved_targets(db, workspace, section, {plan.target_id}, directory=directory)

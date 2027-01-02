@@ -5,9 +5,9 @@ from datetime import datetime
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
-from app.core.policy import PermissionContext
+from app.modules.external_actions.ledger_read import LedgerScope
 from app.modules.external_actions.models import Connector, ConnectorHistory, Grant, Run, RunEvent
-from app.modules.external_actions.orders import Order, action_scope
+from app.modules.external_actions.orders import Order
 from app.modules.external_actions.schemas import StepInput
 from app.modules.external_actions.versions import stamp
 from app.modules.system.models import as_utc
@@ -118,7 +118,7 @@ def shadow_snapshot(
     }
 
 
-def evaluation_view(db: Session, context: PermissionContext, run: Run) -> JsonObject | None:
+def evaluation_view(db: Session, scope: LedgerScope, run: Run) -> JsonObject | None:
     snapshot = db.scalar(
         select(RunEvent.snapshot)
         .where(
@@ -140,7 +140,7 @@ def evaluation_view(db: Session, context: PermissionContext, run: Run) -> JsonOb
         select(RunEvent)
         .join(Run, Run.id == RunEvent.run_id)
         .where(
-            *action_scope(db, context),
+            *scope.conditions,
             Run.intent == intent,
             Run.source_version == version,
             RunEvent.actor_id.is_not(None),

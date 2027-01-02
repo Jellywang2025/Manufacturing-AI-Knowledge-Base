@@ -9,19 +9,20 @@ from typing import cast
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import literal, select
+from sqlalchemy import event, literal, select
 
 from app import main
 from app.core.policy import background_web_context
-from app.infra.raw_warehouse import RawWorkspace
+from app.infra.raw_warehouse import RawWorkspace, workspace_namespace
 from app.infra.worker_queue import Queue, utc_now
 from app.modules.external_actions import assembly, worker
-from app.modules.external_actions.models import Run
+from app.modules.external_actions.models import Run, Step
 from app.modules.external_actions.stops import ExternalStops
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.sandbox import service as sandbox
 from tests.test_spec07_actions_protected_http import (
     DRAFT,
+    QUERY,
     RECORDS,
     ROOT,
     Case,
@@ -37,7 +38,7 @@ from tests.test_spec07_actions_protected_http import (
     verify,
     verify_path,
 )
-from tests.test_system_contract import API, JsonObject, assert_status
+from tests.test_system_contract import API, AUDIT_LOGS, JsonObject, assert_status
 
 # 复用独立测试官的实际回环目标与华兴 API 准备。保护文件保持原样。
 __all__ = ["case", "target"]
@@ -216,8 +217,9 @@ def test_ac01_m6_versions_echo_and_precise_unknown_reconciliation(case: Case) ->
     assert len(case.target.writes()) == 2
 
 
+@pytest.mark.parametrize("conflict", [False, True])
 def test_ac01_known_no_send_can_retry_one_step_only(
-    case: Case, monkeypatch: pytest.MonkeyPatch
+    case: Case, monkeypatch: pytest.MonkeyPatch, conflict: bool,
 ) -> None:
     _, steps = configured(case)
     chair, finance = case.login("老板"), case.login("财务专员")
@@ -226,6 +228,7 @@ def test_ac01_known_no_send_can_retry_one_step_only(
     row = accepted(case.submit(chair, "s1-no-connect", steps), 202)
     previous = case.app.state.external_transport
     attempts = 0
+    checked: list[int] = []
 
     class FailFirstDraft(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -234,13 +237,51 @@ def test_ac01_known_no_send_can_retry_one_step_only(
                 attempts += 1
                 if attempts == 1:
                     raise httpx.ConnectError("合成连接失败", request=request)
-            return await previous.handle_async_request(request)
+            response = await previous.handle_async_request(request)
+            if request.url.path.endswith(QUERY):
+                checked.append(response.status_code)
+            return response
 
     monkeypatch.setattr(case.app.state, "external_transport", FailFirstDraft())
     consume(case)
     pending = case.read(row["id"], finance)
     assert pending["steps"][1]["status"] == "failed"
     assert case.target.writes() == [RECORDS]
+    if conflict:
+        checked.clear()
+        engine = case.app.state.database_engine
+        observed: list[str] = []
+        with engine.connect() as writer:
+            def occupy(conn, cursor, statement, *_args):
+                if (checked and not observed and "raw_sales_orders" in statement
+                        and "IN SHARE MODE NOWAIT" in statement):
+                    observed.append("locked")
+                    writer.exec_driver_sql(
+                        f'LOCK TABLE "{workspace_namespace(case.site)}".raw_sales_orders IN ROW EXCLUSIVE MODE NOWAIT'
+                    )
+
+            def release(error):
+                if observed == ["locked"] and getattr(error.original_exception, "sqlstate", None) == "55P03":
+                    writer.rollback()
+                    observed.append("released")
+
+            event.listen(engine, "before_cursor_execute", occupy)
+            event.listen(engine, "handle_error", release)
+            try:
+                response = compensate(case, finance, pending, "retry")
+            finally:
+                event.remove(engine, "before_cursor_execute", occupy)
+                event.remove(engine, "handle_error", release)
+        audit = case.client.get(AUDIT_LOGS, headers=case.fde, params={"action": "external.ledger.unavailable"})
+        print(f"query={checked} conflict={observed} reconcile={response.status_code} audits={len(audit.json())}")
+        assert checked == [200] and observed == ["locked", "released"]
+        assert attempts == 1 and case.target.writes() == [RECORDS]
+        assert response.status_code == 503 and response.json() == {"detail": "暂时无法读取落仓台账，请稍后重试"}
+        assert audit.status_code == 200 and len(audit.json()) == 1 and audit.json()[0]["resource_id"] is None
+        with case.app.state.session_factory() as db:
+            assert db.get_one(Step, pending["steps"][1]["id"]).dispatch_until is None
+        pending = case.read(row["id"], finance)
+        assert pending["steps"][1]["status"] == "failed"
     settled = accepted(compensate(case, finance, pending, "retry"), 200)
     assert settled["status"] == "completed"
     assert settled["steps"][0] == pending["steps"][0]

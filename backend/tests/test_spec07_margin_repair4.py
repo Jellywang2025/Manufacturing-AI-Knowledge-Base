@@ -43,7 +43,9 @@ def test_identifiable_invoice_with_unverified_contract_blocks_partial_standard_t
     ])
     book = huaxing.client.get(path + "/snapshot-basis", headers=actor, params={"period": prior})
     assert_status(book, 200)
-    assert book.json()["amounts"]["invoice"] == "317.00"
+    # 华兴同单 HX-INV-AC03-2 开在业务日前 15 天，月初时也归入上期。
+    seeded = 300_000 if (day - timedelta(days=15)).isoformat()[:7] == prior[:7] else 0
+    assert book.json()["amounts"]["invoice"] == f"{seeded + 317}.00"
     live = huaxing.client.post(QUERY, headers=actor, json=params)
     assert_status(live, 200)
     assert live.json()["valid_count"] == 1

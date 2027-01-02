@@ -135,6 +135,12 @@ class RawLayout:
 
 
 @dataclass(frozen=True)
+class BatchReceipt:
+    physical: str | None
+    columns: frozenset[str]
+
+
+@dataclass(frozen=True)
 class RawFilter:
     field: str
     values: Collection[str]
@@ -225,12 +231,12 @@ class RawWorkspace:
         query = sa.select(cols.logical, cols.physical, cols.fields).order_by(cols.id)
         for logical, physical, fields in self.connection.execute(query):
             key = logical.casefold()
-            if isinstance(fields, dict):
-                layout = RawLayout(
-                    logical, physical, tuple(fields["columns"]), tuple(fields["logical_columns"])
-                )
-            else:
-                layout = RawLayout(logical, physical, tuple(fields))
+            columns = fields.get("columns") if isinstance(fields, dict) else fields
+            logical_columns = fields.get("logical_columns") if isinstance(fields, dict) else []
+            if (not isinstance(columns, list) or not isinstance(logical_columns, list)
+                    or not all(isinstance(name, str) and name for name in (*columns, *logical_columns))):
+                raise ValueError("原仓布局缺少可核实的字段清单")
+            layout = RawLayout(logical, physical, tuple(columns), tuple(logical_columns))
             entries.setdefault(key, []).append(layout)
         return entries
 
@@ -280,6 +286,198 @@ class RawWorkspace:
         )
         if actual != set(batch_ids):
             raise ValueError("原始层批次尚未迁移或落仓回执缺失")
+
+    def _verify_layouts(self, layouts: Sequence[RawLayout]) -> None:
+        """按当前快照核对原仓表、列序、类型和可空性。"""
+        expected: dict[str, RawLayout] = {}
+        for layout in layouts:
+            if (not all(isinstance(c, str) and c for c in (*layout.columns, *layout.logical_columns))
+                    or len({c.casefold() for c in layout.columns}) != len(layout.columns)
+                    or layout.physical in expected):
+                raise ValueError("原仓布局存在歧义")
+            expected[layout.physical] = layout
+        if not expected:
+            return
+        if not self.postgres:
+            # 使用当前事务的连接；目录的缓存表定义不能证明 SQLite 实列仍在。
+            for layout in layouts:
+                relation = self._relation(layout)
+                columns = self.connection.execute(sa.text("""
+                    SELECT cid, name, lower(type), "notnull", pk
+                    FROM pragma_table_xinfo(:name, 'main') ORDER BY cid
+                """), {"name": relation.name}).all()
+                primary = {c.name: i for i, c in enumerate(relation.primary_key, 1)}
+                declared_columns = [
+                    (i, c.name, c.type.compile(dialect=self.connection.dialect).lower(),
+                     int(not c.nullable), primary.get(c.name, 0))
+                    for i, c in enumerate(relation.columns)
+                ]
+                if columns != declared_columns:
+                    raise ValueError("原仓物理列与布局不符")
+            return
+        # 列编号也参与核对，删除后以原名加回的空列不能继承原证明。
+        actual: dict[str, list[tuple[int, str, str, bool]]] = {}
+        for table, position, name, kind, required in self.connection.execute(sa.text("""
+            SELECT c.relname, a.attnum, a.attname,
+                   pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull
+            FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid
+            JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+            JOIN pg_catalog.pg_type t ON t.oid=a.atttypid
+            WHERE n.nspname=:schema AND c.relname=ANY(:names)
+              AND c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relhassubclass
+              AND a.attcollation=t.typcollation AND a.attgenerated=''
+              AND a.attnum>0 AND NOT a.attisdropped
+            ORDER BY c.oid, a.attnum
+        """), {"schema": self.schema, "names": list(expected)}):
+            actual.setdefault(table, []).append((position, name, kind, required))
+        for name, layout in expected.items():
+            declared = []
+            for i, column in enumerate(self._relation(layout).columns, 1):
+                kind = column.type.compile(dialect=self.connection.dialect).lower()
+                declared.append((i, column.name, kind.replace("varchar", "character varying"), not column.nullable))
+            if actual.get(name) != declared:
+                raise ValueError("原仓物理列与布局不符")
+
+    def batch_receipts(
+        self, table: str, expected: dict[int, int], *, lock: bool = False,
+    ) -> dict[int, BatchReceipt]:
+        """新回执声明物理表，旧回执只声明表头。两者都必须符合落仓列约定。"""
+        if not expected:
+            return {}
+        key = table.casefold()
+        physical = {layout.physical: layout for layout in self.layouts.get(key, [])}
+        logical = {col.casefold() for col in self.columns(table)}
+        cols = self.receipts.c
+        receipts = {}
+        predicate = self._members(cols.batch_id, "verified_batches", list(expected), text=False)
+        query = (
+            sa.select(cols.batch_id, cols.row_count, cols.fields, cols.source_digest)
+            .where(cols.logical_key == key, predicate)
+        )
+        if lock:
+            query = query.order_by(cols.batch_id).with_for_update(read=True, nowait=True)
+        for batch, count, fields, digest in self.connection.execute(query):
+            if count != expected[batch] or count < 0:
+                raise ValueError("原始批次行数与回执不符")
+            layout = None
+            header = fields
+            if isinstance(fields, dict):
+                layout = fields.get("physical")
+                if not isinstance(layout, str) or layout not in physical:
+                    raise ValueError("原始批次布局无法核对")
+                header = fields.get("columns")
+            if not isinstance(header, list) or not all(isinstance(c, str) and c.strip() for c in header):
+                raise ValueError("回执缺少可核实的表头")
+            names = frozenset(c.casefold() for c in header)
+            if not names or len(names) != len(header) or not names <= logical:
+                raise ValueError("原始批次回执字段不符")
+            # 历史迁仓可只建有值的实列，其余空列由 retain_logical_columns 留存。
+            if layout and digest is None and not names <= {c.casefold() for c in physical[layout].columns}:
+                raise ValueError("回执与实际存放布局不符")
+            receipts[batch] = BatchReceipt(layout, names)
+        if receipts.keys() != expected.keys():
+            raise ValueError("原始批次回执不全")
+        return receipts
+
+    def lock_source_layouts(self, tables: Collection[str]) -> None:
+        """写前保护点数所覆盖的实表，包括同批其他行和仍为空的布局。"""
+        if not self.postgres or not tables:
+            return
+        # 先固定本空间的布局集合，再按物理表名固定来源。导入可能正按相反顺序
+        # 写入，冲突即交由调用方回滚，不能拿着业务锁等待。读台账不进入这里。
+        quote = self.connection.dialect.identifier_preparer.format_table
+        self.connection.exec_driver_sql(f"LOCK TABLE {quote(self.catalog)} IN SHARE MODE NOWAIT")
+        self._layouts = self._read_layouts()
+        relations = {
+            quote(self._relation(layout))
+            for table in tables for layout in self.layouts.get(table.casefold(), ())
+        }
+        if relations:
+            names = ", ".join(sorted(relations))
+            self.connection.exec_driver_sql(f"LOCK TABLE {names} IN SHARE MODE NOWAIT")
+
+    def has_batch_rows(self, table: str, batches: Collection[int]) -> bool:
+        """登记缺失时只在当前来源找实收证据，不把已退出映射的表算入。"""
+        for layout in self.layouts.get(table.casefold(), ()):
+            raw = self._relation(layout)
+            match = self._members(raw.c.ingest_batch_id, "orphan_batches", list(batches), text=False)
+            if self.connection.scalar(sa.select(raw.c.ingest_batch_id).where(match).limit(1)) is not None:
+                return True
+        return False
+
+    def verify_batch_rows(
+        self, table: str, expected: dict[int, int], *, lock: bool = False,
+    ) -> dict[int, str]:
+        """在调用方的一致快照内，逐布局核实回执、归属和连续物理键。"""
+        if not expected:
+            return {}
+        key = table.casefold()
+        layouts = self.layouts.get(key, [])
+        self._verify_layouts(layouts)
+        receipts = self.batch_receipts(table, expected, lock=lock)
+        confirmed: dict[int, str] = {}
+        # 不只检查回执指向的布局。其他布局中的错放副本也必须被发现。
+        for layout in layouts:
+            raw = self._relation(layout)
+            columns = {name.casefold(): name for name in layout.columns}
+            narrow: list[int] = []
+            batch_id, pos = raw.c.ingest_batch_id, raw.c[ROW_NUMBER.value]
+            statement = sa.select(
+                batch_id, sa.func.count(), sa.func.count(sa.distinct(pos)), sa.func.min(pos), sa.func.max(pos),
+            ).where(
+                self._members(batch_id, "verified_batches", list(expected), text=False)
+            ).group_by(batch_id)
+            for batch, count, unique, low, high in self.connection.execute(statement):
+                receipt = receipts[batch]
+                if (batch in confirmed or receipt.physical not in (None, layout.physical)
+                        or (count, unique, low, high) != (expected[batch], expected[batch], 1, expected[batch])):
+                    raise ValueError("原始批次物理键、布局或行数不符")
+                if receipt.physical is None and not receipt.columns <= columns.keys():
+                    raise ValueError("历史回执表头与实际存放布局不符")
+                if not columns.keys() <= receipt.columns:
+                    narrow.append(batch)
+                confirmed[batch] = layout.physical
+            if narrow:
+                # 原仓允许把窄表头落入宽布局，但额外列必须为空。分列批量核对，
+                # 不提取字段值，也不对每个历史批次或每一行分别查询。
+                for names in batched(columns, _SQLITE_COMPOUND_TERMS):
+                    counts = [sa.func.count(raw.c[_physical_column(columns[name])]) for name in names]
+                    populated = sa.select(batch_id, *counts).where(
+                        self._members(batch_id, "narrow_batches", narrow, text=False)
+                    ).group_by(batch_id)
+                    for row in self.connection.execute(populated):
+                        if any(n and key not in receipts[row[0]].columns for key, n in zip(names, row[1:], strict=True)):
+                            raise ValueError("回执表头与实际存放列不符")
+        if confirmed.keys() != {batch for batch, count in expected.items() if count}:
+            raise ValueError("原始批次缺行")
+        for batch, count in expected.items():
+            if count == 0:
+                receipt = receipts[batch]
+                compatible = [layout.physical for layout in layouts
+                              if receipt.columns <= {c.casefold() for c in layout.columns}]
+                if not receipt.physical and not compatible:
+                    raise ValueError("历史空批次没有兼容布局")
+                confirmed[batch] = receipt.physical or compatible[0]
+        return confirmed
+
+    def lock_verified_row(
+        self, table: str, physical: str, batch: int, position: int, count: int,
+        columns: Sequence[str], expected: Sequence[object],
+    ) -> None:
+        """只锁写入正在引用的实收行与回执。批次登记由调用方先锁定。"""
+        layout = next(item for item in self.layouts[table.casefold()] if item.physical == physical)
+        raw = self._relation(layout)
+        actual = {name.casefold(): raw.c[_physical_column(name)] for name in layout.columns}
+        row = self.connection.execute(sa.select(
+            raw.c[FINGERPRINT.value], *(self._field(raw, actual, name) for name in columns),
+        ).select_from(raw).where(
+            raw.c.ingest_batch_id == batch, raw.c[ROW_NUMBER.value] == position,
+        ).with_for_update(read=True)).one_or_none()
+        if row is None or tuple(_decode(value) for value in row) != tuple(expected):
+            raise ValueError("原仓记录已变化")
+        receipt = self.batch_receipts(table, {batch: count}, lock=True)[batch]
+        if receipt.physical not in (None, physical):
+            raise ValueError("原仓回执已换布局")
 
     def _relation(self, layout: RawLayout) -> sa.Table:
         return _read_table_definition(
@@ -544,7 +742,10 @@ class RawWorkspace:
             if isinstance(fields, list):
                 legacy = True
             else:
-                wanted.add(fields["physical"])
+                name = fields.get("physical") if isinstance(fields, dict) else None
+                if not isinstance(name, str) or not name:
+                    raise ValueError("原始批次布局无法核对")
+                wanted.add(name)
         if legacy or not wanted <= {layout.physical for layout in available}:
             # 已提交的回执可能晚于本次事务第一次读取目录。
             self._layouts = self._read_layouts()
@@ -585,12 +786,20 @@ class RawWorkspace:
         batch_ids: Sequence[int],
         *,
         include_fingerprint: bool = False,
+        verified_layouts: dict[int, str] | None = None,
     ) -> CTE:
         """建只读 SQL 投影，逻辑列在旧物理布局不存在时以 NULL 补齐。"""
         fields = ("ingest_batch_id", "raw_doc_no", *columns)
         branches = []
         witness = (FINGERPRINT.value,) if include_fingerprint else ()
-        for layout in self._batch_layouts(table, batch_ids) if batch_ids else ():
+        selected = (self.layouts.get(table.casefold(), []) if verified_layouts is not None
+                    else self._batch_layouts(table, batch_ids) if batch_ids else ())
+        for layout in selected:
+            members = batch_ids if verified_layouts is None else [
+                batch for batch in batch_ids if verified_layouts.get(batch) == layout.physical
+            ]
+            if not members:
+                continue
             relation = self._relation(layout)
             actual = {
                 name.casefold(): relation.c[_physical_column(name)] for name in layout.columns
@@ -607,7 +816,7 @@ class RawWorkspace:
                     self._members(
                         relation.c.ingest_batch_id,
                         "quality_batches",
-                        batch_ids,
+                        members,
                         text=False,
                         unique=True,
                     )

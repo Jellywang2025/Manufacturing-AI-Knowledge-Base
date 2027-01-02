@@ -16,6 +16,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.policy import PermissionContext
+from app.exploration_asset import general_proofs
 from app.infra.raw_warehouse import _decode, _encode
 from app.modules.analytics import overview_service as otc
 from app.modules.analytics.models import SettlementRevision
@@ -23,9 +24,13 @@ from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse, ContractRow
 from app.modules.exploration.documents import (
     INSTRUCTION,
-    anchors_for,
+    citation,
+    contract_label,
     declared_ids,
+    document_evidence,
+    needs_manual_preview,
     original_pages,
+    readable_sources,
     requested_terms,
 )
 from app.modules.exploration.orders import original
@@ -173,6 +178,7 @@ class Verified:
     chart: list[JsonObject] = field(default_factory=list)
     draft: DraftInput | None = None
     anchors: dict[int, dict[int, qa_index.Stamp]] = field(default_factory=dict)
+    purposes: dict[int, tuple[int, int]] = field(default_factory=dict)
     mapping_id: int | None = None
     ruling_id: int | None = None
     ruling_day: date | None = None
@@ -337,9 +343,7 @@ def department_keys(db: Session, context: PermissionContext, region: str) -> set
     return {str(identifier) for identifier in db.scalars(select(Department.id).where(*filters))}
 
 
-def target_orders(
-    db, warehouse: AnalyticsWarehouse, plan: Plan, departments: set[str] | None, contracts=None, dated=None,
-):
+def candidate_orders(warehouse: AnalyticsWarehouse, plan: Plan, departments: set[str] | None):
     branches = []
     for binding in warehouse.bindings("sales_orders"):
         required = {"sales_order_no", "contract_no"}
@@ -361,17 +365,21 @@ def target_orders(
             filters.append(order == _encode(plan.route.order_no))
         if departments is not None:
             filters.append(fields["department_id"].in_(sorted(departments)))
-        in_period = true() if contracts is None else contract.in_(select(contracts.c.number))
-        if dated is not None:
-            filters.append(or_(in_period, func.coalesce(contract, "").not_in(select(dated.c.number))))
-        else:
-            filters.append(in_period)
-        branches.append(select(order.label("sales_order_no"), contract.label("contract_no"),
-                               in_period.label("in_period")).where(*filters))
+        branches.append(select(order.label("sales_order_no"), contract.label("contract_no")).where(*filters))
     if not branches:
+        return None
+    return select(combined(branches)).cte()
+
+
+def target_orders(db, warehouse: AnalyticsWarehouse, candidates, contracts=None, dated=None):
+    if candidates is None:
         return [], False
-    eligible = combined(branches)
-    pairs = db.execute(select(eligible).distinct().limit(MAX_SCOPE_KEYS + 1)).all()
+    contract = candidates.c.contract_no
+    in_period = true() if contracts is None else contract.in_(select(contracts.c.number))
+    eligible = select(candidates, in_period.label("in_period"))
+    if dated is not None:
+        eligible = eligible.where(or_(in_period, func.coalesce(contract, "").not_in(select(dated.c.number))))
+    pairs = db.execute(eligible.distinct().limit(MAX_SCOPE_KEYS + 1)).all()
     if len(pairs) > MAX_SCOPE_KEYS:
         raise ScopeTooWide
     keys = {text_value(_decode(number)) for number, _, _ in pairs} - {""}
@@ -468,11 +476,14 @@ def read_otc(db: Session, context: PermissionContext, plan: Plan, result: Verifi
             result.limitations.append("未录入可用于核对该地区的归属依据。")
             return
         narrowed = departments is not None or period is not None or plan.route.order_no is not None
+        needs_orders = narrowed or "delivery" in plan.route.tools
+        candidates = candidate_orders(warehouse, plan, departments) if needs_orders else None
         period_contracts = dated = None
-        if period is not None:
+        if period is not None and candidates is not None:
+            numbers = select(candidates.c.contract_no)
             period_contracts = scoped_contract_rows(
                 landed, warehouse.draft, signed_from=period, signed_to=cutoff,
-                settlement_scope=context, settlement_day=cutoff,
+                settlement_scope=context, settlement_day=cutoff, matching_numbers=numbers,
             )
             if period_contracts is None:
                 result.missing = True
@@ -480,12 +491,12 @@ def read_otc(db: Session, context: PermissionContext, plan: Plan, result: Verifi
             # 只排除已核实确在另一个期间的订单。未知归属留作缺口，不能混入当期已核金额或件数。
             dated = scoped_contract_rows(
                 landed, warehouse.draft, signed_from=date(1, 1, 1), settlement_scope=context,
+                matching_numbers=numbers,
             )
             if dated is None:
                 result.missing = True
                 return
-        needs_orders = narrowed or "delivery" in plan.route.tools
-        orders, excluded = target_orders(db, warehouse, plan, departments, period_contracts, dated) if needs_orders else ([], False)
+        orders, excluded = target_orders(db, warehouse, candidates, period_contracts, dated)
         if narrowed and not orders:
             result.restricted = plan.route.order_no is not None or context.data_scope != DataScope.ALL
             result.missing = True
@@ -626,12 +637,16 @@ def read_documents(db, context, plan, question, revision: str, deadline: float, 
             result.limitations.append("可访问资料空间较多，请先选择需要查证的知识空间。")
             return False
     requests = requested_terms(question, plan)
+    reference_only = any(request.reference_only for request in requests)
     within_limit = len(requests) <= 5
     requests = requests[:5]
+    manual = False
     by_request: list[list[list[JsonObject]]] = [[[] for _ in request.topics] for request in requests]
     for space in spaces:
         knowledge.space_for(db, context, space, operation="knowledge:read")
-        requested = [request.search_text() for request in requests]
+        # 保留合同登记与条款检索，另以单号召回，防止同一文件名挤掉分散在其他页的凭证。
+        requested = dict.fromkeys(request.search_text() for request in requests)
+        requested.update(dict.fromkeys(request.certificate for request in requests if request.certificate))
         matches = [match for subject in requested for match in qa_index.rank(
             db, context, space, revision, subject, None, deadline=min(deadline, perf_counter() + QUERY_SECONDS),
         )]
@@ -639,6 +654,7 @@ def read_documents(db, context, plan, question, revision: str, deadline: float, 
         for match in matches:
             indexed.setdefault(match.item.document_id, []).append(match)
         pages = original_pages(db, context, space, set(indexed))
+        current = readable_sources(db, context, space, set(pages))
         for identifier, found in indexed.items():
             document_pages = pages.get(identifier)
             if not document_pages:
@@ -649,28 +665,68 @@ def read_documents(db, context, plan, question, revision: str, deadline: float, 
             )
             filename = found[0].item.filename
             text = "\n".join(hit.item.text for hit in found)
-            sources = tuple(dict.fromkeys(source for hit in found for source in hit.item.sources))
-            for request, groups in zip(requests, by_request, strict=True):
+            sources = current.get(identifier, [])
+            contract = contract_label(filename, sources)
+            targets = []
+            keywords: set[str] = set()
+            for target, groups in zip(requests, by_request, strict=True):
+                request = target.within(contract)
                 if not request.matches(filename, text, original_ids=identities):
                     continue
+                targets.append((request, groups))
+                if request.certificate:
+                    keywords.add(request.certificate)
+                else:
+                    for topic in request.topics:
+                        keywords.update(topic)
+            if not targets:
+                continue
+            # 只在同一授权原件内按物理位置恢复折行。跨栏疑似命中不能成为断言或写入依据。
+            material = list(document_evidence(sources, document_pages, filename=filename, terms=keywords))
+            for request, groups in targets:
                 for group, topics in zip(groups, request.topics, strict=True):
-                    anchors = anchors_for(sources, document_pages, topics)
-                    if anchors:
+                    terms = {request.certificate} if request.certificate else topics
+                    for item in material:
+                        if not item.matches(terms) or not request.matches_evidence(
+                            item.source.excerpt, numbers=item.numbers, title=item.title,
+                        ):
+                            continue
+                        reference_only = reference_only or item.reference_only
                         result.anchors.setdefault(space, {})[identifier] = found[0].stamp
-                    group.extend({
-                        "source": "document", "space_id": space, "document_id": identifier,
-                        "filename": filename, "evidence_id": anchor.evidence_id, "page_no": anchor.page_no,
-                        "bbox": list(anchor.bbox), "excerpt": anchor.excerpt,
-                    } for anchor in anchors)
+                        group.append(citation(
+                            space, identifier, filename, found[0].stamp.document_version, contract, item,
+                        ))
+            if needs_manual_preview(sources, document_pages, filename=filename, terms=keywords):
+                manual = True
+                result.anchors.setdefault(space, {})[identifier] = found[0].stamp
     groups = [group for request in by_request for group in request]
     evidence = unique(balance_evidence(groups), 5)
+    documents = {identifier for stamps in result.anchors.values() for identifier in stamps}
+    result.purposes = general_proofs(db, context.selected_workspace(), documents)
+    if manual:
+        result.notes.append("部分排版无法可靠还原，请人工查看并核对授权原件的原页。")
+        result.limitations.append("排版不确定的片段仅供原件核对。")
     if not evidence:
+        if manual:
+            return False
         if not result.evidence:
             result.restricted = True
         else:
             result.limitations.append("在授权资料中未定位到可引用的正式原文。")
         return False
+    # 先按全部实际命中的原件核验，同页展示上限不改变路径用途。
+    read_only = result.purposes.keys() != documents
+    for source in evidence:
+        source["read_only"] = source["document_id"] not in result.purposes
     result.evidence.extend(evidence)
+    if read_only:
+        result.notes.append("合同及尚未核验用途的原文只读，请对照授权原件与更正记录人工核对。")
+    if reference_only and read_only:
+        result.notes.append("已定位授权原文。请对照上下文和更正记录查阅，系统不认定凭证归属。")
+        result.limitations.append("检索命中只供查阅，不能据此认定凭证归属或直接保存为已核实的依据。")
+        if not within_limit or not all(groups) or len(groups) > 5:
+            result.limitations.append("部分检索项未定位或超出单轮展示上限，请缩小范围。")
+        return False
     for item in evidence[:2]:
         excerpt = str(item["excerpt"]).splitlines()[0][:160]
         if not INSTRUCTION.search(excerpt) and not (result.metrics and re.search(r"\d\s*(元|件|单)", excerpt)):
@@ -681,7 +737,7 @@ def read_documents(db, context, plan, question, revision: str, deadline: float, 
     if not complete:
         result.missing = True
         result.limitations.append("部分条款未在指定原件中定位，或超过单轮出处上限。")
-    return complete
+    return complete and not read_only and not manual
 
 
 def data_stamp(db: Session, workspace: int) -> tuple[int | None, ...]:

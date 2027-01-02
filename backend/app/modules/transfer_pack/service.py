@@ -1,7 +1,9 @@
+from collections import defaultdict
+from collections.abc import Iterable
 from datetime import timedelta
 from hashlib import sha256
 from json import dumps, loads
-from typing import Any, cast
+from typing import Any
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -11,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.decision_ports import fresh_actor
+from app.modules.knowledge.qa_material import lock_material
 from app.modules.margin.service import workspace_guard
 from app.modules.system.models import as_utc, utc_now
 from app.modules.system.service import audit, lock_organization
@@ -22,6 +25,8 @@ from app.modules.transfer_pack.configuration import (
     encode,
     native_revision,
     portable,
+    portable_guide_origins,
+    require_portable_guides,
     validate_references,
 )
 from app.modules.transfer_pack.models import ConnectorTemplate, Transfer
@@ -157,15 +162,11 @@ def digest(existing: dict) -> str:
 
 def target_plan(db: Session, actor: PermissionContext, package: Package, actions: ActionsPort):
     workspace = workspace_for(actor)
+    require_portable_guides(db, package.sections)
     base = configuration(db, actor, set(package.sections.model_fields_set), actions)
     incoming, existing = encode(package.sections), encode(base)
-    catalog = {}
-    if any(isinstance(item, ConnectorDefinition) for item in incoming.values()):
-        template_fields = getattr(actions, "template_fields", None)
-        if callable(template_fields):
-            catalog = cast(dict[str, dict], template_fields(db, actor))
-        else:
-            catalog = {item.kind: item.fields for item in actions.definitions(db, actor)}
+    has_connectors = any(isinstance(item, ConnectorDefinition) for item in incoming.values())
+    catalog = actions.template_fields(db, actor) if has_connectors else {}
     validate_references(db, workspace, incoming, existing, catalog)
     changes, conflicts, diff = changes_for(db, workspace, incoming, existing)
     baseline = sha256((digest(existing) + native_revision(
@@ -204,7 +205,7 @@ def apply_preview(
     db: Session, initial: PermissionContext, identifier: int, command: ApplyCommand, actions: ActionsPort,
 ) -> Preview:
     workspace = workspace_for(initial)
-    configuration_lock(db, workspace)
+    lock_apply_configuration(db, initial, identifier)
     record = find(db, initial, identifier, kind="preview", lock=True)
     if record.actor_id != initial.user_id:
         raise HTTPException(404, "没有找到当前空间的迁厂预览")
@@ -234,9 +235,32 @@ def apply_preview(
     return preview_view(record)
 
 
-def configuration_lock(db: Session, workspace: int) -> None:
-    # 与本体写入口保持工作空间 → 组织顺序。
-    workspace_guard(db, workspace, read=False)
+def lock_apply_configuration(db: Session, actor: PermissionContext, identifier: int) -> None:
+    workspace = workspace_for(actor)
+    if db.get_bind().dialect.name != "postgresql":
+        # SQLite 先取写锁，涵盖本库所有工厂。
+        configuration_lock(db, workspace)
+        return
+    preview = find(db, actor, identifier, kind="preview")
+    if preview.actor_id != actor.user_id:
+        raise HTTPException(404, "没有找到当前空间的迁厂预览")
+    # 预览包不随应用更新。只用它定位锁，版本、资格与基准由持锁后的流程重读。
+    origins = ()
+    if "guides" in preview.section_codes:
+        origins = portable_guide_origins(db, Package.model_validate(preview.package).sections)
+    configuration_lock(db, workspace, sources=(source for source, _, _ in origins))
+    documents: dict[tuple[int, int], set[int]] = defaultdict(set)
+    for source, space, document in origins:
+        if space is not None and document is not None:
+            documents[source, space].add(document)
+    for (source, space), document_ids in sorted(documents.items()):
+        lock_material(db, source, space, document_ids)
+
+
+def configuration_lock(db: Session, workspace: int, *, sources: Iterable[int] = ()) -> None:
+    # 双向迁厂按工厂编号升序锁。先工作空间，后组织和原件，与用途改记的加锁顺序兼容。
+    for factory in sorted({workspace, *sources}):
+        workspace_guard(db, factory, read=False)
     lock_organization(db, workspace)
 
 
@@ -250,11 +274,18 @@ def guard_native_writers(db: Session, sections: set[str]) -> None:
         db.connection().exec_driver_sql("LOCK TABLE fde_checklist_item IN SHARE ROW EXCLUSIVE MODE")
 
 
+def check_stored_guides(db: Session, row: Transfer) -> None:
+    if "guides" in row.section_codes:
+        require_portable_guides(db, Package.model_validate(row.package).sections)
+
+
 def active_preview(db: Session, initial: PermissionContext, identifier: int) -> Preview:
     actor = WebAuthority.capture(initial).recheck(db)
     row = find(db, actor, identifier, kind="preview")
     if row.actor_id != actor.user_id:
         raise HTTPException(404, "没有找到当前空间的迁厂预览")
+    # 过期和终态仍带完整的计划与冲突，须与待应用预览执行相同的内容核验。
+    check_stored_guides(db, row)
     view = preview_view(row)
     if row.status == "preview" and utc_now() - as_utc(row.created_at) > TTL:
         return view.model_copy(update={"status": "expired"})

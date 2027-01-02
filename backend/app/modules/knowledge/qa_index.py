@@ -146,6 +146,11 @@ def current_sources(workspace_id: int) -> Select:
     return _CURRENT_SOURCE_ROWS.where(Space.workspace_id == workspace_id)
 
 
+def source_versions() -> Select:
+    """供业务依据关联的版本键。正文和可读范围仍须由实际查询者逐次核权。"""
+    return _CURRENT_SOURCE_ROWS.add_columns(Space.workspace_id)
+
+
 @cache
 def _readable_stamps(readable: Select[tuple[int]]) -> Select:
     return _SOURCE_STAMPS.where(Document.id.in_(readable))

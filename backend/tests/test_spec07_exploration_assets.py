@@ -587,6 +587,7 @@ def test_documents_keep_contract_topic_and_authority_together(open_client: OpenC
 
 
 def check_document_requests(site: Site) -> None:
+    from tests.test_spec07_deferred import contract_refusal, readonly_hint
     from tests.test_spec07_exploration_golden import seed_documents
 
     seed_documents(site, [
@@ -598,6 +599,9 @@ def check_document_requests(site: Site) -> None:
          "# PACT-004\f违约金按日计收千分之九。", "违约金按日计收千分之九。", False],
         ["poc-a", "east", "PACT-002a", "PACT-002a:p1",
          "合同编号：PACT-002a\n违约金按日计收万分之五。", "违约金按日计收万分之五。", False],
+        ["poc-a", "east", "PACT-007", "PACT-007:p1",
+         "合同编号：PACT-007\n交付复核凭证编号 RC-9 已签发。\n违约金按日万分之三。",
+         "交付复核凭证编号 RC-9 已签发。", False],
     ], plant="poc-a")
     endpoint = site.seed["knowledge_space_id"]
     wrong = site.question("查 HT-419-A 质保条款；查 HT-419-B 付款节点条款", space_id=endpoint)
@@ -615,6 +619,21 @@ def check_document_requests(site: Site) -> None:
     assert_status(limited, 200)
     assert {row["filename"] for row in limited.json()["evidence"]} == {"HT-419-A.md"}
     assert not limited.json().get("saveable")
+    cases = [confirmed.json(), limited.json()]
+    mixed_modes = []
+    for code, separator in (("RC-9", " 原文；查 PACT-007 的"), ("RC-9", " 和"), ("RC-92", " 原文；查该合同的")):
+        mixed = site.question(f"查 PACT-007 的交付复核凭证编号 {code}{separator}违约金条款", space_id=endpoint)
+        response = site.client.post(QUERY, headers=finance, json=mixed)
+        assert_status(response, 200)
+        evidence = response.json()["evidence"]
+        assert {row["filename"] for row in evidence} == {"PACT-007.md"}
+        excerpts = {row["excerpt"] for row in evidence}
+        assert "违约金按日万分之三。" in excerpts
+        assert ("交付复核凭证编号 RC-9 已签发。" in excerpts) == (code == "RC-9")
+        body = response.json()
+        cases.append(body)
+        mixed_modes.append((body["status"], "documents" in body.get("saveable", [])))
+    refusal: dict[str, object] = {}
     clauses = {"PACT-002": "违约金按日计收。", "PACT-002a": "违约金按日计收万分之五。"}
     for number, question in [
         *((code, f"查 {code} 的违约金条款") for code in ("PACT-001", "PACT-002", "PACT-003", "PACT-004", "PACT-002a")),
@@ -634,6 +653,126 @@ def check_document_requests(site: Site) -> None:
             assert (excerpt in answer.json()["answer"]) == (code == number)
         if number not in clauses:
             assert not answer.json().get("saveable")
+        else:
+            cases.append(answer.json())
+            if number == "PACT-002" and question == "查 PACT-002 的违约金条款":
+                refusal = contract_refusal(
+                    site, finance, site.account("财务总监")["user_id"], answer.json(), "公开合同条款",
+                )
+    print(f"mixed certificate and clause modes={mixed_modes}")
+    assert mixed_modes == [("partial", False)] * 3
+    assert refusal == {"status": 409, "neutral": True, "audit": (1, 1, True), "unchanged": True}, refusal
+    assert all(
+        "documents" not in body.get("saveable", []) and body.get("follow_up") and readonly_hint(body)
+        and all(item.get("read_only") is True for item in body["evidence"])
+        for body in cases
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_each_requested_certificate_owns_its_original_anchor(
+    open_client: OpenClient, isolated_env: dict[str, str],
+) -> None:
+    from tests.test_spec07_exploration_golden import seed_documents
+
+    first = "交付复核凭证编号 RC-9 已签发。"
+    other = "交付复核凭证编号 RC-10 已签发。"
+    signed = "验收签字凭证编号 AC-8 已签发。"
+    penalty = "违约金按日万分之三。"
+    with open_client() as client:
+        site = sandbox(client, admin_token(client, isolated_env), "hx-certificate-clauses")
+        seed_documents(site, [
+            ["poc-a", "east", "PACT-007", "PACT-007:p1",
+             f"合同编号：PACT-007\n{first}\n{other}\n{signed}\n{penalty}", first, False],
+            ["poc-a", "east", "PACT-007a", "PACT-007a:p1",
+             "合同编号：PACT-007a\n验收签字凭证编号 AC-7 已签发。", "验收签字凭证编号 AC-7 已签发。", False],
+        ], plant="poc-a")
+        finance = site.sign_in("财务总监")
+        a = "交付复核凭证编号 RC-9"
+        b = "交付复核凭证编号 RC-10"
+        c = "验收签字凭证编号 AC-8"
+        d = "验收签字凭证编号 AC-7"
+        observed = []
+        expected = []
+        for parts, status, excerpts in (
+            ([a, b, "违约金条款"], "partial", {first, other, penalty}),
+            ([b, a], "partial", {first, other}),
+            ([a, c], "partial", {first, signed}),
+            ([c, a], "partial", {first, signed}),
+            ([a, d], "partial", {first}),
+            ([d, a, "违约金条款"], "partial", {first, penalty}),
+            ([a, "交付复核凭证编号 RC-92"], "partial", {first}),
+            ([a + "和" + c + "及违约金条款"], "partial", {first, signed, penalty}),
+        ):
+            question = "；".join(f"查 PACT-007 的{part}原文" for part in parts)
+            query = site.question(question, space_id=site.seed["knowledge_space_id"])
+            response = site.client.post(QUERY, headers=finance, json=query)
+            assert_status(response, 200)
+            answer = response.json()
+            assert all(row["filename"] == "PACT-007.md" for row in answer["evidence"])
+            can_save = "documents" in answer.get("saveable", [])
+            observed.append((answer["status"], {row["excerpt"] for row in answer["evidence"]}, can_save))
+            expected.append((status, excerpts, False))
+        print(f"certificate groups={observed}")
+        assert observed == expected
+
+
+@pytest.mark.slow
+@pytest.mark.sqlite_slow
+def test_certificate_scope_and_number_lists_in_public_query(
+    open_client: OpenClient, isolated_env: dict[str, str],
+) -> None:
+    from tests.test_spec07_exploration_golden import seed_documents
+
+    first = ("PACT-007.md", "交付复核凭证编号 RC-9 已签发。")
+    second = ("PACT-007.md", "交付复核凭证编号 RC-10 已签发。")
+    decoy = ("PACT-007.md", "交付复核凭证号 AC-7 已签发。")
+    signed = ("PACT-007.md", "验收签字凭证号 AC-8 已签发。")
+    penalty = ("PACT-007.md", "违约金按日万分之三。")
+    other = ("PACT-008.md", "验收签字凭证号 AC-7 已归档。")
+    content = "\n".join(pair[1] for pair in (first, second, decoy, signed, penalty))
+    with open_client() as client:
+        site = sandbox(client, admin_token(client, isolated_env), "hx-certificate-scope")
+        seed_documents(site, [
+            ["poc-a", "east", "PACT-007", "PACT-007:p1", f"合同编号：PACT-007\n{content}", first[1], False],
+            ["poc-a", "east", "PACT-008", "PACT-008:p1", f"合同编号：PACT-008\n{other[1]}", other[1], False],
+        ], plant="poc-a")
+        finance = site.sign_in("财务总监")
+        delivery = "PACT-007 的交付复核凭证编号 RC-9"
+        acceptance = "PACT-008 的验收签字凭证号 AC-7"
+        cases = [
+            ("PACT-007 的验收签字（凭证号 AC-7）", "partial", {decoy}),
+            ("PACT-007 的验收签字对应的凭证号 RC-9", "partial", {first}),
+            ("PACT-007 的验收签字（凭证号 AC-8）", "partial", {signed}),
+            ("PACT-007 的交付复核对应的凭证号 RC-9", "partial", {first}),
+            (f"{delivery} 和 RC-10", "partial", {first, second}),
+            (f"{delivery} 和 RC-10 的", "partial", {first, second}),
+            ("PACT-007 的交付复核凭证编号 RC-10、RC-9", "partial", {first, second}),
+            (f"{delivery} 和 RC-11", "partial", {first}),
+            (f"{delivery} 和 RC-10 及违约金条款", "partial", {first, second, penalty}),
+            (f"{delivery} 和验收签字（凭证号 AC-8）", "partial", {first, signed}),
+            (f"{delivery} 和验收签字对应的凭证号 AC-7", "partial", {first, decoy}),
+            (f"{delivery} 和 {acceptance}", "partial", {first, other}),
+            (f"{acceptance} 和 {delivery}", "partial", {first, other}),
+            (f"{delivery} 和 PACT-008 的验收签字凭证号 AC-8", "partial", {first}),
+            ("PACT-007 和 PACT-008 的验收签字凭证号 AC-7", "restricted", set()),
+        ]
+        failures = []
+        for text, status, citations in cases:
+            request = site.question(f"查 {text} 原文", space_id=site.seed["knowledge_space_id"])
+            response = site.client.post(QUERY, headers=finance, json=request)
+            assert_status(response, 200)
+            body = response.json()
+            actual = {(row["filename"], row["excerpt"]) for row in body["evidence"]}
+            can_save = "documents" in body.get("saveable", [])
+            print(text, body["status"], sorted(actual), can_save)
+            if (body["status"], actual, can_save) != (status, citations, False):
+                failures.append(text)
+            for pair in (first, second, decoy, signed, penalty, other):
+                if pair not in citations and pair[1] in body["answer"]:
+                    failures.append(f"{text} 引用了 {pair[1]}")
+        assert not failures, failures
 
 
 def test_mixed_query_retains_only_the_in_scope_order_when_cash_is_too_wide(

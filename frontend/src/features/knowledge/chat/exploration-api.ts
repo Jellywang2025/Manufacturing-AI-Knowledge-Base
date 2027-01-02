@@ -25,11 +25,17 @@ export type Evidence = {
   order_no?: string;
   contract_no?: string;
   document_id?: number;
+  space_id?: number;
   evidence_id?: number;
   filename?: string;
   page_no?: number;
   bbox?: SourceLine['bbox'] | null;
   excerpt?: string;
+  context?: string;
+  document_version?: string;
+  contract?: string;
+  certificates?: string[];
+  read_only?: boolean;
   title?: string;
 };
 export type Metric = { code: string; value: string | null; unit: string };
@@ -52,13 +58,27 @@ export type Asset = {
 };
 export type Entry = {
   id: number; version: number; status: string; at: string;
-  before: Asset | null; after: Asset;
+  actor_id: number | null;
 };
+export type EntryDetail = Entry & { before?: Asset | null; after?: Asset };
 export type Page<T> = { items: T[]; total: number; offset: number; limit: number };
-export type Observation = { id: number; at: string; status: string; metrics: (Metric & { label: string })[] };
+type ObservationStatus = Result['status'] | 'changed' | 'reauthorize' | 'unknown';
+export type RunHistoryObservation = { at: string; status: ObservationStatus };
+export type Observation = { at: string; status: string; id: number; metrics: (Metric & { label: string })[] };
+export type ObservationPage = Page<Observation | RunHistoryObservation> & { authorization?: string };
 
-export function post<T>(api: Api, path: string, body: object, signal?: AbortSignal) {
-  return api<T>(path, { method: 'POST', body, signal });
+export function hasObservationDetails(row: Observation | RunHistoryObservation): row is Observation {
+  return 'id' in row && Number.isSafeInteger(row.id) && 'metrics' in row && Array.isArray(row.metrics);
+}
+
+export function observationsPath(id: number, limit: number, offset = 0) {
+  return `${assetsPath}/${id}/observations?limit=${limit}&offset=${offset}`;
+}
+
+export async function post<T>(api: Api, path: string, body: object, signal?: AbortSignal) {
+  const response = await api<T>(path, { method: 'POST', body, signal });
+  signal?.throwIfAborted();
+  return response;
 }
 
 export function workspaceUrl(path: string, workspace?: number, extra: Record<string, string> = {}) {

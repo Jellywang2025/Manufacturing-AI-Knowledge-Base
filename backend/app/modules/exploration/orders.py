@@ -225,7 +225,8 @@ def open_draft(
     require_draft(initial)
     workspace = initial.selected_workspace()
     if db.get_bind().dialect.name == "sqlite":
-        lock_sqlite(db, Workspace, (Workspace.id == workspace,))
+        # 写锁争用尚未完成原单核实，不能当成草稿业务冲突留拒绝审计。
+        lock_sqlite(db, Workspace, (Workspace.id == workspace,), busy_status=503)
     source = original(db, initial, form.order_no, form.action)
     if source is None:
         raise HTTPException(404, "找不到可操作的订单")

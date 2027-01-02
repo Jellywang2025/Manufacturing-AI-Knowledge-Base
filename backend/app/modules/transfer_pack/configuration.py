@@ -1,21 +1,25 @@
 """迁厂只读取各模块声明的配置字段，应用使用目标厂的配置入口和表。"""
 
 from collections import defaultdict
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from hashlib import sha256
 from json import dumps
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import insert, select
+from sqlalchemy import ColumnElement, insert, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
+from app.exploration_asset import ExplorationAsset, ExplorationSource
 from app.modules.fde_checklist.models import ChecklistItem, ItemStatus
+from app.modules.knowledge.models import Document
 from app.modules.margin.models import Policy, PolicyDraft
 from app.modules.ontology.metric_models import MetricDefinition
 from app.modules.ontology.object_models import BusinessObject, ObjectVersion
 from app.modules.ontology.object_service import ScopedDefinition
+from app.modules.rule_assets.access import deferred_guide
 from app.modules.rule_assets.lifecycle import stage_asset
 from app.modules.rule_assets.models import Asset, AssetVersion
 from app.modules.rule_assets.schemas import NewAsset
@@ -90,6 +94,50 @@ BUILTIN_FIELDS = {
     row.code: {field.code for field in row.fields} | {"raw_doc_no"} for row in BUILTIN_OBJECTS
 }
 PENDING_SCHEMAS = {"ontology": OntologyTemplate, "metrics": MetricTemplate, "milestones": Milestone, "guides": RuleTemplate}
+
+
+def portable_guide_keys():
+    return select(PortableKey.code).join(Asset, (
+        (Asset.workspace_id == PortableKey.workspace_id) & (Asset.id == PortableKey.native_id)
+    )).where(PortableKey.kind == "guide", Asset.kind == "guide")
+
+
+def deferred_codes():
+    """同一部署的迁厂副本沿用源厂生成的稳定编码。只判编码是否停用，不传递源厂内容。"""
+    return portable_guide_keys().where(deferred_guide())
+
+
+def portable_guide_origins(db: Session, sections: Sections) -> Sequence[tuple[int, int | None, int | None]]:
+    if not sections.guides:
+        return ()
+    # 导出前已登记便携编号。这里只取固定的来源关系，资格须在事务锁后查询。
+    query = (
+        portable_guide_keys().where(PortableKey.code.in_([row.code for row in sections.guides]))
+        .outerjoin_from(Asset, ExplorationAsset, (
+            (ExplorationAsset.workspace_id == Asset.workspace_id) & (ExplorationAsset.guide_id == Asset.id)
+        ))
+        .outerjoin(ExplorationSource, ExplorationSource.asset_id == ExplorationAsset.id)
+        .outerjoin(Document, Document.id == ExplorationSource.document_id)
+        .with_only_columns(PortableKey.workspace_id, Document.space_id, Document.id)
+        .distinct()
+    )
+    return db.execute(query).tuples().all()
+
+
+def deferred_review() -> ColumnElement[bool]:
+    return (LocalReview.section == "guides") & LocalReview.code.in_(deferred_codes())
+
+
+def available_reviews(workspace: int):
+    return select(LocalReview).where(LocalReview.workspace_id == workspace, ~deferred_review())
+
+
+def require_portable_guides(db: Session, sections: Sections) -> None:
+    # 离线文件没有源厂 ID。只撤回已知的整包，不能悄悄改写已预览的内容。
+    if sections.guides:
+        blocked = deferred_codes().where(PortableKey.code.in_([row.code for row in sections.guides]))
+        if db.scalar(select(blocked.exists())):
+            raise HTTPException(409, "包内配置已不可用，请从源厂重新导出并预览")
 
 
 def check_catalog_codes(sections: Sections) -> None:
@@ -265,7 +313,7 @@ def asset_templates(db: Session, workspace: int, sections: AbstractSet[str]) -> 
     kinds = [kind for kind, key in (("rule", "rules"), ("guide", "guides")) if key in sections]
     rows = db.execute(select(Asset, AssetVersion).join(AssetVersion).where(
         Asset.workspace_id == workspace, Asset.kind.in_(kinds), Asset.version == AssetVersion.version,
-        Asset.status != "disabled",
+        Asset.status != "disabled", ~deferred_guide(),
     ).order_by(Asset.kind, Asset.object_type, Asset.id)).all()
     projected: dict[str, list[RuleTemplate]] = {"rules": [], "guides": []}
     standard = {asset.id: value for asset, version in rows if (value := builtin_asset(asset, version)) is not None}
@@ -340,7 +388,7 @@ def configuration(
         config["roles"] = role_templates(db, workspace)
     pending = set(PENDING_SCHEMAS) & sections
     if pending:
-        for row in db.scalars(select(LocalReview).where(LocalReview.workspace_id == workspace, LocalReview.section.in_(pending))):
+        for row in db.scalars(available_reviews(workspace).where(LocalReview.section.in_(pending))):
             config[row.section].append(PENDING_SCHEMAS[row.section].model_validate(row.definition))
     for name in sections - {"industry"}:
         config[name].sort(key=lambda row: (row.code, getattr(row, "version", 1)))

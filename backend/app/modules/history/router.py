@@ -3,10 +3,10 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, JsonValue
 from sqlalchemy import Integer, String, case, cast, func, literal, null, select, union_all
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import Session, aliased
 
 from app.core.pagination import Filters, ListPage, counted_page
 from app.core.policy import (
@@ -25,6 +25,9 @@ from app.modules.analytics.schemas import SupplementView
 from app.modules.analytics.supplement_service import history_views
 from app.modules.exploration import history_projection as exploration_history
 from app.modules.external_actions import history_projection as actions_history
+from app.modules.external_actions.access import READ as ACTION_READ
+from app.modules.external_actions.access import open_snapshot
+from app.modules.external_actions.ledger_read import LedgerScope, verified_read
 from app.modules.harness import history_projection as harness_history
 from app.modules.im import history_projection as im_history
 from app.modules.ingestion.models import IngestionBatch
@@ -149,10 +152,19 @@ def supplement_actors(workspace_id: int, *, postgres: bool):
     )
 
 
+def history_db(db: Database, request: Request) -> Session:
+    # 只在可能合查动作历史时，先于 WebContext 固定读取快照。
+    params = request.query_params
+    if params.get("category") in (None, "business") and params.get("kind") in (None, *actions_history.RUN_KINDS):
+        open_snapshot(db)
+    return db
+
+
 @router.get("/workspaces/{workspace_id}/history")
 def history(
     workspace_id: Id,
-    db: Database,
+    request: Request,
+    db: Annotated[Session, Depends(history_db)],
     context: WebContext,
     filters: Filters,
     response: Response,
@@ -392,17 +404,30 @@ def history(
                             page_binding=projected.c.binding, search_already_applied=True, all_company=True,
                         )
 
-    if not branches:
-        return HistoryPage(items=[], total=0, limit=limit, offset=offset)
-    data = (branches[0] if len(branches) == 1 else union_all(*branches)).subquery()
-    # 一个分支的 kind 为常量，跳过它可缩短深页排序键。
-    kind_order = (("kind", False),) if len(branches) > 1 else ()
-    newest_first = sort != ["created_at:asc"]
-    rows, total = counted_page(
-        db, data, (("created_at", newest_first), *kind_order, ("id", True),
-                   ("parent_id", False), ("binding", False)),
-        limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind in {"contract", "harness_proposal"},
-    )
+    def page(scope: LedgerScope | None = None):
+        if scope is not None:
+            actions_history.add_runs(scope, add)
+        if not branches:
+            return [], 0
+        data = (branches[0] if len(branches) == 1 else union_all(*branches)).subquery()
+        kind_order = (("kind", False),) if len(branches) > 1 else ()
+        newest_first = sort != ["created_at:asc"]
+        rows, total = counted_page(
+            db, data, (("created_at", newest_first), *kind_order, ("id", True),
+                       ("parent_id", False), ("binding", False)),
+            limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind in {"contract", "harness_proposal"},
+        )
+        if scope is not None:
+            actions_history.verify_event_page(
+                db, context.selected_workspace(), {row["id"] for row in rows if row["kind"] == "external_run_event"},
+            )
+        return rows, total
+
+    if (kind in (None, *actions_history.RUN_KINDS) and include("business", ACTION_READ)
+            and not query_has_nul):
+        rows, total = verified_read(request, db, context, page)
+    else:
+        rows, total = page()
     records = {}
     contract_actors = {}
     if contracts_enabled and mapping is not None and draft is not None:

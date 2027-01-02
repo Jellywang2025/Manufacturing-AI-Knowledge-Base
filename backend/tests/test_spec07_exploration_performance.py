@@ -126,17 +126,39 @@ def test_region_month_dynamic_sql_ignores_same_month_other_department_and_unmatc
         outputs, measurements = [], []
         for form in forms:
             statements: list[int] = []
+            timings: list[tuple[str, float]] = []
 
-            def observe(_connection, cursor, statement, _parameters, _context, _many, samples=statements):
+            def start_sql(_conn, _cursor, sql, _params, ctx, _many):
+                ctx.probe_start = perf_counter()
+                ctx.probe_kind = (
+                    "period_orders" if "in_period" in sql else
+                    "margin" if "margin_cost" in sql else
+                    "contracts" if "raw_contracts" in sql else "other"
+                )
+
+            def failed_sql(error):
+                ctx = error.execution_context
+                if ctx is not None and hasattr(ctx, "probe_start"):
+                    print("regional SQL error", ctx.probe_kind, getattr(error.original_exception, "sqlstate", None),
+                          round(perf_counter() - ctx.probe_start, 4))
+
+            def observe(_connection, cursor, statement, _parameters, ctx, _many, samples=statements, costs=timings):
                 if statement.lstrip().upper().startswith(("SELECT", "WITH")):
                     samples.append(max(cursor.rowcount, 0))
+                    costs.append((ctx.probe_kind, round(perf_counter() - ctx.probe_start, 4)))
 
             started = perf_counter()
+            event.listen(engine, "before_cursor_execute", start_sql)
+            event.listen(engine, "handle_error", failed_sql)
             event.listen(engine, "after_cursor_execute", observe)
             try:
                 result = site.client.post(web.QUERY, headers=chair, json=form)
             finally:
                 event.remove(engine, "after_cursor_execute", observe)
+                event.remove(engine, "handle_error", failed_sql)
+                event.remove(engine, "before_cursor_execute", start_sql)
+            print("regional form", len(outputs), "seconds", round(perf_counter() - started, 4),
+                  "slowest", sorted(timings, key=lambda item: -item[1])[:3])
             assert_status(result, 200)
             assert result.json()["status"] in {"ok", "partial"}
             assert web.metrics(result.json())["order_quantity"] == 3

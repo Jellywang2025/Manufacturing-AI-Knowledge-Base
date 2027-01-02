@@ -38,6 +38,10 @@ class Echo:
 
 
 class ActionsPort(Protocol):
+    def template_fields(
+        self, db: Session, context: PermissionContext,
+    ) -> dict[str, dict[str, Literal["text", "number", "date", "boolean"]]]: ...
+
     def bound(
         self, db: Session, workspace_id: int, datasource_id: int, datasource_version: int,
     ) -> bool: ...

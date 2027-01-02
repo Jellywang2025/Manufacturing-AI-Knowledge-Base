@@ -9,11 +9,14 @@ from knowledge_qa_support import recognized
 from openpyxl import load_workbook
 from sqlalchemy import select
 
+from app.modules.exploration.models import ExplorationAsset
 from app.modules.harness.models import HistoryEntry, Outbox
 from app.modules.system.models import AuditLog
 from tests import test_spec07_exploration_protected as web
 from tests.fixtures.otc.generate import generate
+from tests.spec07_excerpt_lines import matching_excerpt_lines
 from tests.sqlite_case_template import wait_for_template_indexes
+from tests.test_spec07_deferred import independent_database, readonly_hint
 from tests.test_system_contract import API, OpenClient, admin_token, assert_status, serialized
 
 QUESTION = "HT-2026-018 违约金条款 + 华东区上月毛利下滑原因 + 帮我起草华东重工暂停发货提案卡"
@@ -64,28 +67,42 @@ def test_story_seven_reads_terms_margin_and_stops_for_the_chair(
         citations = [item for item in result["evidence"] if item.get("document_id") == document]
         assert citations and "万分之五" in serialized(citations)
         # 制度原文按页和行框定位，只有正式字段证据才有 evidence_id。
+        source = web.get(site, chair, f"{API}/knowledge/documents/{document}")
         for item in citations:
-            page = next(row for row in original["pages"] if row["page_no"] == item["page_no"])
-            left, top, right, bottom = item["bbox"]
-            assert 0 <= left < right <= 1 and 0 <= top < bottom <= 1
-            lines = [line["text"] for line in page["lines"]
-                     for x1, y1, x2, y2 in [line["bbox"]] if left <= x1 < x2 <= right and top <= y1 < y2 <= bottom]
-            assert item["excerpt"] in "\n".join(lines)
+            assert matching_excerpt_lines(item, source, original), (
+                f'原件 {item.get("document_id")} 第 {item.get("page_no")} 页引用缺少逐字定位证据'
+            )
         draft = result["draft"]
         assert draft["action"] == "pause_shipment" and draft["order_no"] == "HX-SO-CASH-A"
         assert web.business_writes(site) == initial
 
+        asset_checks = {
+            "合同引文只读": all(item.get("read_only") is True for item in citations),
+            "答复有只读提示": readonly_hint(result),
+            "独立经营步骤可存": set(result["saveable"]) == {"margin"},
+        }
+        markers = (QUESTION, "HT-2026-018", "万分之五", *(item["excerpt"] for item in citations))
         for kind, title in (("guide", "华东异常损耗复核步骤"), ("monitor", "华东异常损耗监控")):
             saved = client.post(ASSETS, headers=chair, json={
                 "title": title, "kind": kind, "follow_up": result["follow_up"],
             })
             assert_status(saved, 201)
             asset_id = saved.json()["id"]
-            assert web.get(site, chair, f"{ASSETS}/{asset_id}")["title"] == title
+            detail = web.get(site, chair, f"{ASSETS}/{asset_id}")
+            assert detail["title"] == title
+            with independent_database(site) as db:
+                persisted = db.get_one(ExplorationAsset, asset_id).path
+            route = persisted["route"]
+            asset_checks[f"{kind} 只保留毛利路由"] = isinstance(route, dict) and route["tools"] == ["margin"]
+            asset_checks[f"{kind} 无合同原问原文"] = all(
+                marker not in serialized(data) for marker in markers for data in (detail, persisted)
+            )
             if kind == "guide":
                 library = web.get(site, chair, f"{API}/knowledge/rule-assets?kind=guide")
                 guide = next(row for row in library["items"] if row["id"] == saved.json()["guide_id"])
-                assert guide["title"] == title and guide["status"] == "pending"
+                assert guide["status"] == "pending" and guide["title"] != title
+                asset_checks["共享模板为独立毛利安全标题"] = guide["title"] == "毛利查证指导书"
+                asset_checks["共享模板无合同原问原文"] = all(marker not in serialized(guide) for marker in markers)
             assert_status(client.get(f"{ASSETS}/{asset_id}", headers=sales), 403, 404)
 
         receipt = client.post(web.DRAFTS, headers=chair, json=draft)
@@ -112,3 +129,5 @@ def test_story_seven_reads_terms_margin_and_stops_for_the_chair(
                 AuditLog.workspace_id == site.id, AuditLog.resource_id == proposal,
                 AuditLog.action == "harness.decision.approve",
             )).all() == [site.account("老板")["user_id"]]
+        print(f"华兴同厂混问资产核对={asset_checks}")
+        assert all(asset_checks.values()), asset_checks

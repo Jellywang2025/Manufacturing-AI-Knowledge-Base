@@ -11,15 +11,18 @@ from time import monotonic, perf_counter
 
 import anyio
 from fastapi import FastAPI, HTTPException
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
 from app.decision_ports import fresh_actor
+from app.exploration_asset import ExplorationAsset, ExplorationSource, general_proofs
 from app.infra.model_gateway import ModelConfig, ModelGateway, ModelUnavailable
 from app.modules.analytics.overview_service import business_date
 from app.modules.exploration.authority import database_thread
 from app.modules.exploration.orders import open_draft, original, require_draft
 from app.modules.exploration.planning import (
+    BUSINESS_TOOLS,
     MARGIN_READ,
     READ,
     SAVE,
@@ -102,7 +105,8 @@ class AssetProof:
             Verified(mapping_id=result.mapping_id if otc else None, data_stamp=result.data_stamp if otc else None,
                      ruling_day=result.ruling_day if delivery else None, ruling_id=result.ruling_id if delivery else None,
                      margin_reads=result.margin_reads if margin else [], margin_stamp=result.margin_stamp if margin else None,
-                     anchors=result.anchors if documents else {}, rules=result.rules if "rules" in tools else None),
+                     anchors=result.anchors if documents else {}, purposes=result.purposes if documents else {},
+                     rules=result.rules if "rules" in tools else None),
             revision if documents else None,
             tuple(dict.fromkeys(code for tool in tools for code in result.tool_gaps.get(tool, []))),
         )
@@ -146,7 +150,8 @@ class Exploration:
     def path(self, context: PermissionContext, key: str) -> SavedPath:
         with self._path_lock:
             item = self._paths.get(key)
-        if item is None or not item.authorizes(context):
+        # 旧缓存中的人工确认标识不用于续问或保存。新条目只含独立查证结果。
+        if item is None or getattr(item, "confirmation", None) is not None or not item.authorizes(context):
             raise HTTPException(409, "查证路径已失效，请重新查证")
         return item
 
@@ -371,18 +376,33 @@ class Exploration:
             raise HTTPException(403, "当前账号没有经营查证权限")
         return current
 
+    @contextmanager
+    def margin_recheck(self, db: Session) -> Iterator[None]:
+        """保留外层的放行锁，在同一连接的只读范围内复核业务事实。"""
+        if db.get_bind().dialect.name != "postgresql":
+            yield
+            return
+        # 回到保存点同时恢复事务原先的读写模式，后续仍可保存资产及审计。
+        with db.begin_nested() as check:
+            db.connection().exec_driver_sql("SET LOCAL transaction_read_only = on")
+            yield
+            check.rollback()
+
     def verify_margin(
         self, db: Session, current: PermissionContext, stamp: tuple[int | None, ...] | None,
         reads: list[tuple[MarginQuery, MarginResult]],
     ) -> None:
-        if stamp is not None and reads and stamp != margin_stamp(db, current, reads[0][0]):
-            raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
-        sqlite = db.get_bind().dialect.name == "sqlite"
-        for query, result in reads:
-            if query.order_no or sqlite:
-                latest = self.app.state.margin.query(db, current, query)
-                if latest != result:
-                    raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
+        if not reads:
+            return
+        with self.margin_recheck(db):
+            if stamp is not None and stamp != margin_stamp(db, current, reads[0][0]):
+                raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
+            sqlite = db.get_bind().dialect.name == "sqlite"
+            for query, result in reads:
+                if query.order_no or sqlite:
+                    latest = self.app.state.margin.query(db, current, query)
+                    if latest != result:
+                        raise HTTPException(409, "毛利事实或策略已更新，请重新查证")
 
     def verify_result(
         self, db: Session, *, context: PermissionContext,
@@ -422,6 +442,19 @@ class Exploration:
         for space, stamps in sorted(result.anchors.items()):
             if qa_index.source_stamps(db, workspace, set(stamps), current, space) != stamps:
                 raise HTTPException(409, "资料原文或授权已更新，请重新查证")
+        documents = {identifier for stamps in result.anchors.values() for identifier in stamps}
+        if general_proofs(db, workspace, documents) != result.purposes:
+            raise HTTPException(409, "资料用途已更新，请重新查证")
+        if plan.asset_id is not None and "documents" in plan.route.tools:
+            # 监控使用原来核过的出处。禁止以今日同词命中替换历史依据。
+            expected_sources = select(ExplorationSource.document_id).join(
+                ExplorationAsset, ExplorationAsset.id == ExplorationSource.asset_id,
+            ).where(
+                ExplorationAsset.id == plan.asset_id, ExplorationAsset.workspace_id == workspace,
+                ExplorationAsset.actor_id == current.user_id, ~ExplorationAsset.deferred,
+            )
+            if not documents or documents != set(db.scalars(expected_sources)) or documents != result.purposes.keys():
+                raise HTTPException(409, "资料依据已更新，请重新查证")
         if result.draft is not None:
             require_draft(current)
             latest = original(db, current, plan.draft_order, result.draft.action, customer=plan.customer)
@@ -448,7 +481,9 @@ class Exploration:
             and current.credential_type == "web"
         ):
             saveable = [tool for tool in plan.route.tools if tool in result.evidenced_tools]
-            revision = self.gateway.embedding_revision(config) if config is not None and "documents" in saveable else None
+            if "documents" in plan.route.tools and "documents" not in saveable:
+                saveable = [tool for tool in saveable if tool in BUSINESS_TOOLS]
+            revision = self.gateway.embedding_revision(config) if config is not None and result.anchors else None
             proof = AssetProof.from_result(plan, result, saveable, revision) if saveable else None
             follow_up = self.remember(current, form, plan, executed=True, verified=proof)
         content = result.json(plan, follow_up=follow_up)

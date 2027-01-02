@@ -1,10 +1,9 @@
 """受控动作、三档策略、额度和台账公开入口。"""
 
-from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -20,6 +19,7 @@ from app.modules.external_actions.access import (
     SUBMIT,
     Approver,
     Breaker,
+    LedgerSnapshot,
     Reader,
     Submitter,
     actor,
@@ -39,6 +39,13 @@ from app.modules.external_actions.evaluation import (
     replay_targets,
     shadow_snapshot,
 )
+from app.modules.external_actions.history_projection import verify_event_steps
+from app.modules.external_actions.ledger_read import (
+    LedgerQuery,
+    LedgerScope,
+    read_ledger,
+    verified_read,
+)
 from app.modules.external_actions.models import (
     Connector,
     ConnectorHistory,
@@ -48,7 +55,10 @@ from app.modules.external_actions.models import (
     RunEvent,
     Step,
 )
-from app.modules.external_actions.orders import action_scope, find_order, require_order
+from app.modules.external_actions.orders import (
+    find_order,
+    require_order,
+)
 from app.modules.external_actions.policy import (
     connectors_for,
     covering_grant,
@@ -73,7 +83,6 @@ from app.modules.external_actions.state import (
     initialize,
     lock_submission_keys,
     open_stop,
-    position_order,
     protect,
     queue_run,
     record,
@@ -471,7 +480,7 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
         evaluation = None
         if current.mode == "replay":
             history = (
-                find_order(db, actual, form.order_no, as_of=form.as_of, lock=False)
+                find_order(db, actual, form.order_no, as_of=form.as_of, lock=True)
                 if form.as_of else None
             )
             if history and (history.owner, history.department) != (source.owner, source.department):
@@ -498,8 +507,8 @@ def submit(form: RunInput, request: Request, db: Database, context: Submitter) -
             raise
         denied(request, db, context)
         raise HTTPException(409, "外部动作暂被占用，请刷新后重试") from None
-    except HTTPException:
-        denied(request, db, context)
+    except HTTPException as error:
+        denied(request, db, context, ledger_unavailable=error.status_code == 503)
         raise
 
 
@@ -594,7 +603,8 @@ def recover(
         db.commit()
         return response
     except (HTTPException, ValueError) as error:
-        denied(request, db, context, run_id)
+        unavailable = isinstance(error, HTTPException) and error.status_code == 503
+        denied(request, db, context, run_id, ledger_unavailable=unavailable)
         if isinstance(error, HTTPException):
             raise
         raise HTTPException(409, "连接器或数据源待重新核验") from None
@@ -616,68 +626,27 @@ def list_runs(
     offset: int,
     *,
     compensation: bool,
+    response: Response,
+    request: Request,
 ):
     if date_from and date_to and date_from > date_to:
         raise HTTPException(422, "开始时间不能晚于截止时间")
-    current = WebAuthority.capture(context).recheck(db)
-    filters = [*action_scope(db, current)]
-    if status:
-        filters.append(Run.status == status)
-    if compensation:
-        filters.append(Run.status == "compensation")
-    if q:
-        if "\x00" in q:
-            raise HTTPException(422, "搜索条件无效")
-        filters.append(
-            Run.order_no.icontains(q, autoescape=True)
-            | Run.contract_no.icontains(q, autoescape=True)
-        )
-    if date_from is not None:
-        filters.append(Run.created_at >= date_from.astimezone(UTC))
-    if date_to is not None:
-        filters.append(Run.created_at <= date_to.astimezone(UTC))
-    # 先对窄身份投影做授权计数和分页，再取本页回执。全表排序不携带凭据密文。
-    selected = (
-        select(
-            Run.id.label("run_id"),
-            Run.created_at.label("created_at"),
-            func.count().over().label("total"),
-        )
-        .where(*filters)
-        .order_by(Run.created_at.desc(), Run.id.desc())
-        .limit(limit)
-        .offset(offset)
-        .subquery()
-    )
-    page = db.execute(
-        select(Run, selected.c.total)
-        .join(selected, selected.c.run_id == Run.id)
-        .order_by(selected.c.created_at.desc(), selected.c.run_id.desc()),
-    ).all()
-    total = page[0][1] if page else 0
-    if not page and offset:
-        total = db.scalar(select(func.count(Run.id)).where(*filters))
-    rows = [row for row, _ in page]
-    steps: dict[int, list[Step]] = defaultdict(list)
-    if rows:
-        for step in db.scalars(
-            select(Step)
-            .where(Step.run_id.in_([row.id for row in rows]))
-            .order_by(*position_order())
-        ):
-            steps[step.run_id].append(step)
-    return {
-        "items": [run_view(row, steps[row.id]) for row in rows],
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-    }
+    if q and "\x00" in q:
+        raise HTTPException(422, "搜索条件无效")
+    query = LedgerQuery(q, status, date_from, date_to, limit, offset, compensation)
+    elapsed, page = read_ledger(request, db, context, query)
+    response.headers["Server-Timing"] = f"ledger;dur={elapsed:.4f}"
+    response.headers["X-Ledger-Source"] = "warehouse"
+    response.headers["X-Ledger-Sql-Count"] = str(db.info["ledger_sql"])
+    return page
 
 
 @router.get("/runs")
 def runs(
-    db: Database,
+    db: LedgerSnapshot,
     context: Reader,
+    response: Response,
+    request: Request,
     q: Search = None,
     status: RunStatus | None = None,
     date_from: From = None,
@@ -685,13 +654,16 @@ def runs(
     limit: Limit = 20,
     offset: Offset = 0,
 ):
-    return list_runs(db, context, q, status, date_from, date_to, limit, offset, compensation=False)
+    return list_runs(db, context, q, status, date_from, date_to, limit, offset,
+                     compensation=False, response=response, request=request)
 
 
 @router.get("/compensations")
 def compensations(
-    db: Database,
+    db: LedgerSnapshot,
     context: Reader,
+    response: Response,
+    request: Request,
     q: Search = None,
     status: RunStatus | None = None,
     date_from: From = None,
@@ -699,27 +671,27 @@ def compensations(
     limit: Limit = 20,
     offset: Offset = 0,
 ):
-    return list_runs(db, context, q, status, date_from, date_to, limit, offset, compensation=True)
+    return list_runs(db, context, q, status, date_from, date_to, limit, offset,
+                     compensation=True, response=response, request=request)
 
 
-def detail(db: Session, context: PermissionContext, run_id: int) -> Run:
-    current = WebAuthority.capture(context).recheck(db)
-    if not current.allows(READ):
-        raise HTTPException(403, "当前账号缺少动作查看权限")
-    run = db.scalar(select(Run).where(Run.id == run_id, *action_scope(db, current)))
+def detail(db: Session, scope: LedgerScope, run_id: int) -> Run:
+    run = db.scalar(select(Run).where(Run.id == run_id, *scope.conditions))
     if run is None:
         raise HTTPException(404, "找不到当前授权范围内的外部动作")
     return run
 
 
 @router.get("/runs/{run_id}")
-def read_run(run_id: Id, db: Database, context: Reader) -> JsonObject:
-    row = detail(db, context, run_id)
-    result = run_view(row, run_steps(db, row))
-    if row.mode != "controlled":
-        current = WebAuthority.capture(context).recheck(db)
-        result["evaluation"] = evaluation_view(db, current, row)
-    return result
+def read_run(run_id: Id, request: Request, db: LedgerSnapshot, context: Reader) -> JsonObject:
+    def read(scope: LedgerScope) -> JsonObject:
+        row = detail(db, scope, run_id)
+        result = run_view(row, run_steps(db, row))
+        if row.mode != "controlled":
+            result["evaluation"] = evaluation_view(db, scope, row)
+        return result
+
+    return verified_read(request, db, context, read)
 
 
 def event_view(row: RunEvent) -> JsonObject:
@@ -738,7 +710,8 @@ def event_view(row: RunEvent) -> JsonObject:
 @router.get("/runs/{run_id}/history")
 def run_history(
     run_id: Id,
-    db: Database,
+    request: Request,
+    db: LedgerSnapshot,
     context: Reader,
     status: RunStatus | None = None,
     date_from: From = None,
@@ -746,42 +719,46 @@ def run_history(
     limit: Limit = 20,
     offset: Offset = 0,
 ):
-    detail(db, context, run_id)
-    query = select(RunEvent).where(RunEvent.run_id == run_id)
-    if date_from and date_to and date_from > date_to:
-        raise HTTPException(422, "开始时间不能晚于截止时间")
-    if status:
-        query = query.where(RunEvent.status == status)
-    if date_from:
-        query = query.where(RunEvent.created_at >= date_from.astimezone(UTC))
-    if date_to:
-        query = query.where(RunEvent.created_at <= date_to.astimezone(UTC))
-    total = db.scalar(select(func.count()).select_from(query.subquery()))
-    return {
-        "items": [
-            event_view(row)
-            for row in db.scalars(
-                query.order_by(RunEvent.version.desc()).limit(limit).offset(offset),
-            )
-        ],
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-    }
+    def read(scope: LedgerScope):
+        run = detail(db, scope, run_id)
+        query = select(RunEvent).where(RunEvent.run_id == run_id)
+        if date_from and date_to and date_from > date_to:
+            raise HTTPException(422, "开始时间不能晚于截止时间")
+        if status:
+            query = query.where(RunEvent.status == status)
+        if date_from:
+            query = query.where(RunEvent.created_at >= date_from.astimezone(UTC))
+        if date_to:
+            query = query.where(RunEvent.created_at <= date_to.astimezone(UTC))
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
+        events = db.scalars(query.order_by(RunEvent.version.desc()).limit(limit).offset(offset)).all()
+        verify_event_steps(db, run.workspace_id, events)
+        return {
+            "items": [event_view(row) for row in events],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    return verified_read(request, db, context, read)
 
 
 @router.get("/runs/{run_id}/history/{event_id}")
-def event_detail(run_id: Id, event_id: Id, db: Database, context: Reader) -> JsonObject:
-    detail(db, context, run_id)
-    event = db.scalar(select(RunEvent).where(RunEvent.run_id == run_id, RunEvent.id == event_id))
-    if event is None:
-        raise HTTPException(404, "找不到该处置历史")
-    prior = db.scalar(
-        select(RunEvent)
-        .where(RunEvent.run_id == run_id, RunEvent.version < event.version)
-        .order_by(RunEvent.version.desc())
-        .limit(1)
-    )
-    result = event_view(event)
-    result["before"] = dict(prior.snapshot) if prior else None
-    return result
+def event_detail(run_id: Id, event_id: Id, request: Request, db: LedgerSnapshot, context: Reader) -> JsonObject:
+    def read(scope: LedgerScope):
+        run = detail(db, scope, run_id)
+        event = db.scalar(select(RunEvent).where(RunEvent.run_id == run_id, RunEvent.id == event_id))
+        if event is None:
+            raise HTTPException(404, "找不到该处置历史")
+        prior = db.scalar(
+            select(RunEvent)
+            .where(RunEvent.run_id == run_id, RunEvent.version < event.version)
+            .order_by(RunEvent.version.desc())
+            .limit(1)
+        )
+        verify_event_steps(db, run.workspace_id, [event, prior] if prior else [event])
+        result = event_view(event)
+        result["before"] = dict(prior.snapshot) if prior else None
+        return result
+
+    return verified_read(request, db, context, read)

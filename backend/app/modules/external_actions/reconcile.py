@@ -2,11 +2,12 @@
 
 from asyncio import timeout
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from logging import getLogger
 
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
@@ -63,6 +64,7 @@ class Reservation:
     attempt: int
     retryable: bool
     known_unsent: bool
+    until: datetime
 
 
 def locked_step(
@@ -132,15 +134,37 @@ async def reconcile(
         if step.dispatch_until is not None:
             step.status = "unknown"
             clear_absence(step)
-        step.dispatch_until = utc_now() + timedelta(seconds=BUDGET + 5)
+        until = utc_now() + timedelta(seconds=BUDGET + 5)
+        step.dispatch_until = until
         run.version += 1
         record(db, run, steps, "rechecking", current.user_id, step)
         reserved = Reservation(
             target, read_target, operation(run, step), run.version, step.attempt,
-            retryable, known_unsent,
+            retryable, known_unsent, until,
         )
         db.commit()
         return reserved
+
+    def release_check(db: Session, check: Reservation) -> None:
+        # 只撤销本次未进入派发的查证占位。写前登记已推进版本和次数，必须保留未知态。
+        try:
+            limit_lock_wait(db)
+            run = db.scalar(select(Run).where(
+                Run.id == run_id, Run.workspace_id == context.selected_workspace(),
+                Run.version == check.version, Run.status == "compensation",
+            ).with_for_update(nowait=True))
+            if run is None:
+                return
+            step = db.scalar(select(Step).where(
+                Step.workspace_id == run.workspace_id, Step.run_id == run.id,
+                Step.id == step_id, Step.attempt == check.attempt, Step.status.in_(("failed", "unknown")),
+            ))
+            if step and step.dispatch_until and as_utc(step.dispatch_until) == as_utc(check.until):
+                step.dispatch_until = None
+                db.commit()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            getLogger(__name__).warning("查证占位待到期释放 %s", type(exc).__name__)
 
     def lookup_target(db: Session, run: Run, step: Step, original: Target) -> Target:
         if original.kind not in ABSENCE_TARGETS:
@@ -252,8 +276,10 @@ async def reconcile(
         db.commit()
         return response
 
+    registered: Reservation | None = None
     try:
         reservation = await threaded_db(request, reserve)
+        registered = reservation
 
         def read_fence() -> None:
             short_fence(app, lambda db: fenced(db, reservation))
@@ -283,13 +309,18 @@ async def reconcile(
                             reservation.outbound,
                             before_dispatch=write_fence,
                         )
-                    except HTTPException:
+                    except HTTPException as failure:
+                        if failure.status_code == 503:
+                            raise
                         result = Result(evidence, error="核查后授权已变化，未安排补发")
         except TimeoutError:
             result = Result("unknown", error="核查超时取消，待按单核对")
         return await threaded_db(request, lambda db: settle(db, reservation, result, resend=resend))
-    except HTTPException:
-        await threaded_db(request, lambda db: denied(request, db, context, run_id))
+    except HTTPException as error:
+        unavailable = error.status_code == 503
+        await threaded_db(request, lambda db: denied(request, db, context, run_id, ledger_unavailable=unavailable))
+        if unavailable and registered is not None:
+            await threaded_db(request, lambda db: release_check(db, registered))
         raise
     except OperationalError as error:
         if not lock_timed_out(error):

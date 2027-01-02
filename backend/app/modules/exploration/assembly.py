@@ -8,6 +8,7 @@ from app.modules.exploration.orders import DRAFT_CREATED, AssistantStopSource
 from app.modules.exploration.planning import DRAFT, READ, SAVE
 from app.modules.exploration.router import router
 from app.modules.exploration.service import Exploration
+from app.modules.exploration.source_review import CONFIRMED
 
 ROUTERS = (router, assets_router)
 PERMISSIONS = {
@@ -16,6 +17,7 @@ PERMISSIONS = {
     SAVE: "保存已授权的查证路径",
 }
 AUDIT_ACTIONS = {
+    CONFIRMED: "人工确认合同凭证原文",
     DRAFT_CREATED: "创建待人工处理的经营提案",
     DENIED: "拒绝经营查证写入",
     ASSET_CREATED: "保存经营查证路径",

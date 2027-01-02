@@ -4,11 +4,12 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import StrictBool, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 
 from app.core.pagination import Filters, ListPage, Page
 from app.core.policy import PermissionContext, WebContext
 from app.decision_ports import fresh_actor
+from app.exploration_asset import ExplorationSource
 from app.infra.db import Database
 from app.modules.analytics.overview_service import business_date
 from app.modules.exploration.asset_paths import next_business_day, saved_input
@@ -16,30 +17,43 @@ from app.modules.exploration.authority import (
     ASSET_CREATED,
     ASSET_UPDATED,
     ExploreContext,
+    WriteContext,
     asset_scope,
     read_operation,
 )
 from app.modules.exploration.models import AssetEvent, ExplorationAsset, MonitorObservation
 from app.modules.exploration.monitor import (
     AUTH_REQUIRED,
+    HISTORY_TITLE,
+    OBSERVATION_STATUSES,
     audience,
     authority_deadline,
     authorization_expiry,
     epoch,
+    history_monitor,
     monitor_actor,
+    monitor_title,
     observe,
     require_monitor_access,
+    require_monitor_sources,
+    require_source_readers,
 )
 from app.modules.exploration.planning import READ, SAVE, TOOLS, Plan
 from app.modules.exploration.reads import (
     METRICS,
     TIMEOUT,
+    Verified,
     commit_with_budget,
     expired,
+    read_documents,
     statement_budget,
 )
 from app.modules.exploration.service import Exploration
-from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
+from app.modules.knowledge.contract_projection_service import (
+    lock_contract_confirmation,
+    lock_mapping,
+)
+from app.modules.rule_assets.access import GUIDE_CATEGORIES
 from app.modules.rule_assets.lifecycle import stage_asset
 from app.modules.rule_assets.models import Asset as RuleAsset
 from app.modules.rule_assets.schemas import GuideContent, GuideStep, NewAsset
@@ -104,11 +118,18 @@ def lookup(db: Database, context: PermissionContext, asset_id: int, *, lock: boo
 
 
 def view(row: ExplorationAsset, status: str | None = None) -> JsonObject:
-    daily = row.originating_session_id is not None
+    status = "deferred" if row.deferred else status or row.status
+    if row.kind == "monitor" and status == "deferred":
+        return {
+            "id": row.id, "kind": row.kind, "title": HISTORY_TITLE, "status": status,
+            "version": row.version, "guide_id": None,
+            "created_at": as_utc(row.created_at).isoformat(), "updated_at": as_utc(row.updated_at).isoformat(),
+        }
+    daily = row.originating_session_id is not None and not row.deferred
     expiry = authorization_expiry(row) if not daily else None
     return {
-        "id": row.id, "kind": row.kind, "title": row.title, "status": status or row.status, "version": row.version,
-        "guide_id": row.guide_id, "created_at": as_utc(row.created_at).isoformat(),
+        "id": row.id, "kind": row.kind, "title": row.title, "status": status, "version": row.version,
+        "guide_id": None if row.deferred else row.guide_id, "created_at": as_utc(row.created_at).isoformat(),
         "updated_at": as_utc(row.updated_at).isoformat(),
         "next_run_at": as_utc(row.next_run_at).isoformat() if row.next_run_at else None,
         "last_run_at": as_utc(row.last_run_at).isoformat() if row.last_run_at else None,
@@ -133,12 +154,15 @@ def result_page(response: Response, page: Page, items: list[JsonObject]) -> Json
             "limit": page.limit or 20, "offset": page.offset}
 
 
-def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan, gap_codes: tuple[str, ...]) -> int:
+def stage_guide(db: Database, context: PermissionContext, plan: Plan, gap_codes: tuple[str, ...]) -> int:
     workspace = context.selected_workspace()
     if context.user_id is None or not context.allows("rules:read"):
         raise HTTPException(403, "当前账号没有场景指导书权限")
     risk = "receivable" if "receivables" in plan.route.tools else "commitment"
-    # M4 可共享的模板只保留工具任务，不带私有原单键、金额、原文或模型内容。
+    # 个人标题可以含私有原文。M4 从首版起只接收工具类别，列表、搜索和历史共用安全标题。
+    tools = plan.route.tools
+    category = GUIDE_CATEGORIES.get(tools[0], "经营") if len(tools) == 1 else "综合经营"
+    title = f"{category}查证指导书"
     instructions = []
     for tool in plan.route.tools:
         instruction = TOOLS[tool][1]
@@ -180,7 +204,7 @@ def stage_guide(db: Database, context: PermissionContext, title: str, plan: Plan
 
 @router.post("", status_code=201)
 async def create(
-    request: Request, response: Response, context: ExploreContext, form: SaveInput,
+    request: Request, response: Response, context: WriteContext, form: SaveInput,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
     if context.is_fde_admin or not context.allows(SAVE) or not context.allows(READ) or context.user_id is None:
@@ -199,26 +223,37 @@ async def create(
 
     def write(db: Database) -> JsonObject:
         existing = select(ExplorationAsset).where(*asset_scope(context), ExplorationAsset.save_key == key)
-        previous = db.scalar(existing)
-        if previous is not None:
-            exploration.after_lock(db, context, authority.recheck, SAVE)
-            return receipt(previous)
+        documents = "documents" in proof.plan.route.tools
+        if not documents:
+            previous = db.scalar(existing)
+            if previous is not None:
+                exploration.after_lock(db, context, authority.recheck, SAVE)
+                return receipt(previous)
         current = exploration.verify_result(
             db, context=context, plan=proof.plan, result=proof.witness, recheck=authority.recheck,
             deadline=deadline, config=proof.embedding_revision, permission=SAVE,
         )
         workspace = current.selected_workspace()
         plan = proof.plan
+        if documents:
+            # 在已锁定的原件和当前授权下重查本地索引。旧签发标识与幂等回读也走同一资格判断。
+            fresh = Verified()
+            if not proof.embedding_revision or not read_documents(
+                db, current, saved.plan, saved.form.question, proof.embedding_revision, deadline, fresh,
+            ) or fresh.anchors != proof.witness.anchors or fresh.purposes != proof.witness.purposes:
+                raise HTTPException(409, "当前原文不支持保存，请重新查证")
+            exploration.after_lock(db, current, authority.recheck, SAVE)
         previous = db.scalar(existing)
         if previous is not None:
             return receipt(previous)
-        guide = stage_guide(db, current, form.title, plan, proof.gaps) if form.kind == "guide" else None
+        guide = stage_guide(db, current, plan, proof.gaps) if form.kind == "guide" else None
         now = utc_now()
         row = ExplorationAsset(
             workspace_id=workspace, actor_id=actor, guide_id=guide,
             title=form.title, kind=form.kind, status="pending" if guide else "active", version=1,
             path={"route": plan.route.model_dump(mode="json"), "space_id": plan.space,
-                  "question": saved.form.question, "authority": authority.model_dump(mode="json"),
+                  "question": saved.form.question if documents else "；".join(TOOLS[t][1] for t in plan.route.tools),
+                  "source_count": len(proof.witness.purposes), "authority": authority.model_dump(mode="json"),
                   "authorization_expires_at": request.state.exploration_session_expires_at.isoformat(),
                   "audience": audience(current), "epoch": 1,
                   "scopes": {tool: scope.model_dump(mode="json") for tool, scope in (plan.scopes or {}).items()}},
@@ -229,6 +264,19 @@ async def create(
         )
         db.add(row)
         db.flush()
+        for stamps in proof.witness.anchors.values():
+            for identifier, stamp in stamps.items():
+                purpose, verifier = proof.witness.purposes[identifier]
+                db.add(ExplorationSource(
+                    asset_id=row.id, document_id=identifier, purpose_id=purpose, actor_id=verifier,
+                    document_version=stamp.document_version, recognition_id=stamp.recognition_id,
+                    fact_revision=stamp.fact_revision,
+                ))
+        if documents:
+            db.flush()
+            db.refresh(row, ["deferred"])
+            if row.deferred:
+                raise HTTPException(409, "资料依据已更新，请重新查证")
         event(db, row, None)
         commit_with_budget(db, deadline)
         return receipt(row)
@@ -237,6 +285,8 @@ async def create(
 
 
 def receipt(row: ExplorationAsset) -> JsonObject:
+    if row.deferred:
+        raise HTTPException(409, "此路径仅供历史查阅")
     return {"id": row.id, "version": row.version, "status": row.status, "guide_id": row.guide_id}
 
 
@@ -244,32 +294,43 @@ def receipt(row: ExplorationAsset) -> JsonObject:
 def list_assets(
     db: Database, response: Response, context: WebContext, filters: Filters, page: ListPage, kind: Kind | None = None,
 ) -> JsonObject:
-    status = func.coalesce(RuleAsset.status, ExplorationAsset.status).label("current_status")
+    status = case(
+        (or_(ExplorationAsset.deferred, history_monitor(context)), "deferred"),
+        else_=func.coalesce(RuleAsset.status, ExplorationAsset.status),
+    ).label("current_status")
     statement = select(ExplorationAsset, status).outerjoin(RuleAsset, (
         RuleAsset.id == ExplorationAsset.guide_id
     ) & (RuleAsset.workspace_id == ExplorationAsset.workspace_id)).where(*asset_scope(context))
     if kind is not None:
         statement = statement.where(ExplorationAsset.kind == kind)
     statement = filters.apply(statement, at=ExplorationAsset.updated_at, status=status,
-                              actor=ExplorationAsset.actor_id, text=(ExplorationAsset.title,))
+                              actor=ExplorationAsset.actor_id, text=(monitor_title(context, ExplorationAsset.title),))
     rows = page.rows(db, statement, response, ExplorationAsset.updated_at.desc(),
                         ExplorationAsset.id.desc(), default_limit=20)
     return result_page(response, page, [view(row, current_status) for row, current_status in rows])
 
 
 @router.get("/{asset_id}")
-def detail(db: Database, response: Response, context: WebContext, asset_id: Id) -> JsonObject:
+async def detail(request: Request, response: Response, context: ExploreContext, asset_id: Id) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
-    row = lookup(db, context, asset_id)
-    status = db.scalar(select(RuleAsset.status).where(
-        RuleAsset.id == row.guide_id, RuleAsset.workspace_id == row.workspace_id,
-    )) if row.guide_id else None
-    return view(row, status)
+
+    def read(db: Database) -> JsonObject:
+        status = case((history_monitor(context), "deferred"), else_=RuleAsset.status)
+        result = db.execute(select(ExplorationAsset, status).outerjoin(RuleAsset, (
+            RuleAsset.id == ExplorationAsset.guide_id
+        ) & (RuleAsset.workspace_id == ExplorationAsset.workspace_id)).where(
+            *asset_scope(context), ExplorationAsset.id == asset_id,
+        )).one_or_none()
+        if result is None:
+            raise HTTPException(404, "未找到可访问的查证资产")
+        return view(*result)
+
+    return await asset_transaction(request, read)
 
 
 @router.put("/{asset_id}")
 async def update(
-    response: Response, context: ExploreContext, request: Request, asset_id: Id, form: UpdateInput,
+    response: Response, context: WriteContext, request: Request, asset_id: Id, form: UpdateInput,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
     deadline = request.state.exploration_deadline
@@ -286,6 +347,8 @@ def edit_monitor(
     current = fresh_actor(db, context, SAVE, enterprise_only=True)
     if current.user_id != row.actor_id or not current.allows(READ):
         raise HTTPException(404, "未找到可访问的查证资产")
+    if row.deferred or db.scalar(select(history_monitor(current)).where(ExplorationAsset.id == row.id)):
+        raise HTTPException(409, "此路径仅供历史查阅")
     if row.version != form.version:
         raise HTTPException(409, "资产版本已变化，请刷新后重试")
     if row.kind != "monitor":
@@ -326,9 +389,25 @@ def edit_monitor(
     return view(row)
 
 
+def require_runnable_monitor(
+    db: Database, row: ExplorationAsset, context: PermissionContext, *, lock: bool = False,
+) -> None:
+    if row.kind != "monitor" or (not row.deferred and row.status != "active"):
+        raise HTTPException(409, "监控卡片当前未启用")
+    require_monitor_sources(db, row, lock=lock)
+    if lock:
+        db.refresh(row, ["deferred"])
+        context = fresh_actor(db, context, SAVE, enterprise_only=True)
+    require_monitor_access(row, context, history=row.deferred)
+    original = monitor_actor(db, row, lock=lock, history=row.deferred)
+    require_source_readers(db, row, context, original)
+    if row.deferred:
+        raise HTTPException(409, "此路径仅供历史查阅")
+
+
 @router.post("/{asset_id}/run")
 async def run_monitor(
-    response: Response, context: ExploreContext, asset_id: Id, request: Request,
+    response: Response, context: WriteContext, asset_id: Id, request: Request,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
     if not context.allows(SAVE):
@@ -336,10 +415,7 @@ async def run_monitor(
 
     def load(db: Database) -> ExplorationAsset:
         row = lookup(db, context, asset_id)
-        if row.kind != "monitor" or row.status != "active":
-            raise HTTPException(409, "监控卡片当前未启用")
-        require_monitor_access(row, context)
-        monitor_actor(db, row)
+        require_runnable_monitor(db, row, context)
         return row
 
     row = await asset_transaction(request, load)
@@ -362,7 +438,7 @@ async def run_monitor(
             latest = lookup(db, context, asset_id, lock=True)
             if latest.version != version or latest.status != "active":
                 raise HTTPException(409, "监控卡片已更新，请重新读取")
-            monitor_actor(db, latest, lock=True)
+            require_runnable_monitor(db, latest, context, lock=True)
             value = callback(db)
             monitor_actor(db, latest)
             require_monitor_access(latest, exploration.after_lock(db, context, authority.recheck, SAVE))
@@ -375,32 +451,70 @@ async def run_monitor(
 
 
 @router.get("/{asset_id}/observations")
-def observations(
-    db: Database, response: Response, context: WebContext, asset_id: Id, page: ListPage,
+async def observations(
+    request: Request, response: Response, context: ExploreContext, asset_id: Id, page: ListPage,
 ) -> JsonObject:
+    return await asset_transaction(request, lambda db: read_observations(db, response, context, asset_id, page))
+
+
+def read_observations(
+    db: Database, response: Response, context: PermissionContext, asset_id: int, page: Page,
+) -> JsonObject:
+    # 用现有公司、资产及资料行锁固定本次读所依据的路径和原件。
+    lock_mapping(db, context.selected_workspace())
     row = lookup(db, context, asset_id, lock=True)
-    require_monitor_access(row, context)
+    require_monitor_sources(db, row, lock=True)
+    db.refresh(row, ["deferred"])
+    restricted = row.deferred and row.kind == "monitor"
+    require_monitor_access(row, context, history=restricted)
+    require_source_readers(db, row, context)
     try:
-        monitor_actor(db, row)
-    except (HTTPException, ValueError):
+        monitor_actor(db, row, history=restricted)
+    except HTTPException:
+        if restricted:
+            raise
         response.headers["Cache-Control"] = "private, no-store"
         return {
             "items": [], "total": 0, "limit": page.limit or 20, "offset": page.offset, "authorization": AUTH_REQUIRED,
         }
-    statement = select(MonitorObservation).where(MonitorObservation.asset_id == row.id)
-    entries = page.scalars(db, statement, response, MonitorObservation.at.desc(),
-                           MonitorObservation.id.desc(), default_limit=20)
-    monitor_actor(db, row, lock=True)
-    require_monitor_access(row, fresh_actor(db, context, READ, enterprise_only=True))
-    return result_page(response, page, [{
-        "id": entry.id, "at": as_utc(entry.at).isoformat(), "status": entry.status,
-        "metrics": entry.summary["metrics"] if entry.epoch == epoch(row) else [],
-    } for entry in entries])
+    original = monitor_actor(db, row, lock=True, history=restricted)
+    current = fresh_actor(db, context, SAVE, enterprise_only=True)
+    require_monitor_access(row, current, history=restricted)
+    require_source_readers(db, row, current, original)
+    order = MonitorObservation.at.desc(), MonitorObservation.id.desc()
+    scope = MonitorObservation.asset_id == row.id
+    if restricted:
+        # 历史库曾把拒绝授权也写作观察，必须在总数和分页前排除。
+        statement = select(MonitorObservation.at, MonitorObservation.status).where(
+            scope, MonitorObservation.status != AUTH_REQUIRED,
+        )
+        rows = page.rows(db, statement, response, *order, default_limit=20)
+        items: list[JsonObject] = [{
+            "at": as_utc(at).isoformat(), "status": status if status in OBSERVATION_STATUSES else "unknown",
+        } for at, status in rows]
+    else:
+        entries = page.scalars(db, select(MonitorObservation).where(scope), response, *order, default_limit=20)
+        items = [{
+            "id": entry.id, "at": as_utc(entry.at).isoformat(), "status": entry.status,
+            "metrics": entry.summary["metrics"] if entry.epoch == epoch(row) else [],
+        } for entry in entries]
+    original = monitor_actor(db, row, history=restricted)
+    current = fresh_actor(db, current, SAVE, enterprise_only=True)
+    require_monitor_access(row, current, history=restricted)
+    require_source_readers(db, row, current, original)
+    return result_page(response, page, items)
 
 
-def project_event(row: AssetEvent) -> JsonObject:
-    return {"id": row.id, "version": row.version, "at": as_utc(row.at).isoformat(),
-            "status": row.status, "actor_id": row.actor_id, "before": row.before, "after": row.after}
+def event_query(context: PermissionContext, asset_id: int):
+    return select(
+        AssetEvent.id, AssetEvent.version, AssetEvent.at, AssetEvent.status, AssetEvent.actor_id,
+    ).join(ExplorationAsset, ExplorationAsset.id == AssetEvent.asset_id).where(
+        *asset_scope(context), AssetEvent.asset_id == asset_id,
+    )
+
+
+def project_event(event_id: int, version: int, at: datetime, status: str, actor_id: int) -> JsonObject:
+    return {"id": event_id, "version": version, "at": as_utc(at).isoformat(), "status": status, "actor_id": actor_id}
 
 
 @router.get("/{asset_id}/history")
@@ -408,11 +522,24 @@ def history(
     db: Database, response: Response, context: WebContext, asset_id: Id, filters: Filters, page: ListPage,
 ) -> JsonObject:
     lookup(db, context, asset_id)
-    statement = filters.apply(select(AssetEvent).where(AssetEvent.asset_id == asset_id),
-                              at=AssetEvent.at, status=AssetEvent.status, actor=AssetEvent.actor_id,
-                              text=(AssetEvent.title,))
-    rows = page.scalars(db, statement, response, AssetEvent.at.desc(), AssetEvent.id.desc(), default_limit=20)
-    return result_page(response, page, [project_event(row) for row in rows])
+    monitor = ExplorationAsset.kind == "monitor"
+    statement = filters.apply(
+        event_query(context, asset_id).add_columns(
+            monitor.label("is_monitor"),
+            case((monitor, None), else_=AssetEvent.before).label("before"),
+            case((monitor, None), else_=AssetEvent.after).label("after"),
+        ),
+        at=AssetEvent.at, status=AssetEvent.status, actor=AssetEvent.actor_id,
+        text=(monitor_title(context, AssetEvent.title),),
+    )
+    rows = page.rows(db, statement, response, AssetEvent.at.desc(), AssetEvent.id.desc(), default_limit=20)
+    items = []
+    for event_id, version, at, status, actor_id, monitor, before, after in rows:
+        item = project_event(event_id, version, at, status, actor_id)
+        if not monitor:
+            item.update(before=before, after=after)
+        items.append(item)
+    return result_page(response, page, items)
 
 
 @router.get("/{asset_id}/history/{event_id}")
@@ -421,7 +548,16 @@ def history_detail(
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
     lookup(db, context, asset_id)
-    row = db.scalar(select(AssetEvent).where(AssetEvent.asset_id == asset_id, AssetEvent.id == event_id))
+    restricted = history_monitor(context)
+    row = db.execute(event_query(context, asset_id).add_columns(
+        restricted.label("history_only"),
+        case((restricted, None), else_=AssetEvent.before).label("before"),
+        case((restricted, None), else_=AssetEvent.after).label("after"),
+    ).where(AssetEvent.id == event_id)).one_or_none()
     if row is None:
         raise HTTPException(404, "未找到可访问的资产历史")
-    return project_event(row)
+    identifier, version, at, status, actor_id, restricted, before, after = row
+    item = project_event(identifier, version, at, status, actor_id)
+    if not restricted:
+        item.update(before=before, after=after)
+    return item

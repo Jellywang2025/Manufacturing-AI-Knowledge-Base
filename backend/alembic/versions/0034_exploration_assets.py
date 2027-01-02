@@ -9,7 +9,10 @@ down_revision = "0033_margin_and_transfer"
 branch_labels = None
 depends_on = None
 
-TABLES = ("exploration_monitor_observation", "exploration_asset_event", "exploration_asset", "exploration_stop")
+TABLES = (
+    "exploration_source", "exploration_document_purpose", "exploration_monitor_observation",
+    "exploration_asset_event", "exploration_asset", "exploration_stop",
+)
 
 
 def upgrade() -> None:
@@ -60,6 +63,30 @@ def upgrade() -> None:
                     ["workspace_id", "actor_id", "status", "updated_at", "id"])
     op.create_index("ix_exploration_monitor_due", "exploration_asset", ["kind", "status", "next_run_at", "id"])
     op.create_index("ix_exploration_monitor_origin", "exploration_asset", ["originating_session_id"])
+    op.create_table(
+        "exploration_document_purpose",
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("document_id", sa.Integer, sa.ForeignKey("kb_document.id"), nullable=False, unique=True),
+        sa.Column("workspace_id", sa.Integer, sa.ForeignKey("sys_workspace.id"), nullable=False),
+        sa.Column("actor_id", sa.Integer, sa.ForeignKey("sys_user.id"), nullable=False),
+        sa.Column("purpose", sa.String(12), nullable=False),
+        sa.Column("document_version", sa.String(120), nullable=False),
+        sa.Column("recognition_id", sa.Integer, nullable=False),
+        sa.Column("fact_revision", sa.BigInteger, nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    op.create_table(
+        "exploration_source",
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("asset_id", sa.Integer, sa.ForeignKey("exploration_asset.id"), nullable=False),
+        sa.Column("document_id", sa.Integer, sa.ForeignKey("kb_document.id"), nullable=False),
+        sa.Column("purpose_id", sa.Integer, sa.ForeignKey("exploration_document_purpose.id"), nullable=False),
+        sa.Column("actor_id", sa.Integer, sa.ForeignKey("sys_user.id"), nullable=False),
+        sa.Column("document_version", sa.String(120), nullable=False),
+        sa.Column("recognition_id", sa.Integer, nullable=False),
+        sa.Column("fact_revision", sa.BigInteger, nullable=False),
+        sa.UniqueConstraint("asset_id", "document_id"),
+    )
     op.create_table("exploration_monitor_revocation", sa.Column("identifier", sa.String(64), primary_key=True))
     op.create_table(
         "exploration_asset_event",

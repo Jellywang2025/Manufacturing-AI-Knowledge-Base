@@ -577,9 +577,9 @@ def tool_denial(error: HTTPException) -> types.ServerResult:
 
 
 def tool_success(payload: dict[str, Any], *, operation: str = "") -> types.ServerResult:
-    # 毛利结构化对象与 Web 共用。发布门禁的提示随完整文字回执返回。
+    # 毛利结果与起草回执均与 Web 共用，发布门禁的提示随完整文字回执返回。
     structured = payload
-    if operation == "call.query_margin":
+    if operation in {"call.query_margin", "call.draft_stop"}:
         structured = {key: value for key, value in payload.items() if key not in {"warnings", "limitations"}}
     return types.ServerResult(
         types.CallToolResult(

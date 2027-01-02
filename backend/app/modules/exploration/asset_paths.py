@@ -22,10 +22,10 @@ def saved_input(row: ExplorationAsset, day: date) -> tuple[ExploreInput, Plan]:
     scopes = row.path.get("scopes")
     if "scopes" not in row.path and len(required) <= 1:
         # 旧的单工具路径只有一个已确认的业务范围，仍可按原范围重跑。
-        return form, Plan(route, day, form.space_id)
+        return form, Plan(route, day, form.space_id, asset_id=row.id)
     if not isinstance(scopes, dict) or not required.issubset(scopes):
         raise ValueError("保存路径缺少已确认的工具范围")
     bindings: dict[Tool, Route] = {tool: Route.model_validate(scopes[tool]) for tool in required}
     if any(binding.tools != [tool] for tool, binding in bindings.items()):
         raise ValueError("保存的工具范围与查证路径不符")
-    return form, Plan(route, day, form.space_id, scopes=bindings)
+    return form, Plan(route, day, form.space_id, scopes=bindings, asset_id=row.id)

@@ -1,11 +1,11 @@
 """工作台权限、原会话重检与负责核平的财务岗位。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from logging import getLogger
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from sqlalchemy import case, false, func, or_, select
+from sqlalchemy import case, event, false, func, or_, select
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -20,7 +20,7 @@ from app.core.policy import (
     require_fresh_web_authority,
     require_web_permission,
 )
-from app.infra.db import db_session
+from app.infra.db import Database, db_session
 from app.infra.worker_queue import limit_lock_wait, lock_timed_out
 from app.modules.system.audit import audit
 from app.modules.system.models import (
@@ -47,6 +47,31 @@ Submitter = Annotated[PermissionContext, Depends(require_web_permission(SUBMIT))
 Approver = Annotated[PermissionContext, Depends(require_web_permission(APPROVE))]
 Breaker = Annotated[PermissionContext, Depends(require_web_permission(BREAKER))]
 Reconciler = Annotated[PermissionContext, Depends(require_web_permission(RECONCILE))]
+
+
+def open_snapshot(db: Session) -> None:
+    # 必须先于 WebContext，在同一个 get_db 连接上固定授权、原单、步骤和回执。
+    if db.get_bind().dialect.name == "postgresql":
+        db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+
+
+def ledger_snapshot(db: Database) -> Iterator[Session]:
+    open_snapshot(db)
+    connection = db.connection()
+    db.info["ledger_sql"] = 0
+
+    def count(*_args: object) -> None:
+        db.info["ledger_sql"] += 1
+
+    event.listen(connection, "before_cursor_execute", count)
+    try:
+        yield db
+    finally:
+        event.remove(connection, "before_cursor_execute", count)
+        db.info.pop("ledger_sql", None)
+
+
+LedgerSnapshot = Annotated[Session, Depends(ledger_snapshot)]
 
 
 def actor(
@@ -89,13 +114,15 @@ AsyncWeb = Annotated[PermissionContext, Depends(async_web)]
 
 
 def denied(
-    request: Request, db: Session, context: PermissionContext, identifier: int | None = None
+    request: Request, db: Session, context: PermissionContext, identifier: int | None = None,
+    *, ledger_unavailable: bool = False,
 ) -> None:
     db.rollback()
     try:
         with request.app.state.session_factory.begin() as ledger:
             limit_lock_wait(ledger)
-            audit(ledger, context.user_id, context.workspace_id, "external.denied", identifier)
+            action = "external.ledger.unavailable" if ledger_unavailable else "external.denied"
+            audit(ledger, context.user_id, context.workspace_id, action, None if ledger_unavailable else identifier)
     except SQLAlchemyError as error:
         logger.error("外部动作拒绝审计暂不可用 %s", type(error).__name__)
 

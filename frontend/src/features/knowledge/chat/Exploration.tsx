@@ -1,18 +1,20 @@
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { Tag } from 'antd';
 import { Button, Feedback, Field, Panel } from '../../../components/Controls';
-import { FormDrawer, WorkbenchDrawer } from '../../../components/WorkbenchDrawer';
+import { FormDrawer } from '../../../components/WorkbenchDrawer';
 import { ApiError, errorMessage, type Api } from '../../../lib/api';
 import { useResource } from '../../../lib/use-resource';
 import { StopCard } from '../../harness/StopCard';
 import type { Proposal } from '../../harness/api';
+import { useHistoryRecheck, useHistoryRequestApi } from '../../history/use-history-recheck';
 import type { LibraryTransfer } from '../library/api';
-import { OriginalPage } from '../review/OriginalPage';
+import { ExplorationSource } from './ExplorationSource';
 import { GuidePrompts } from './GuidePrompts';
 import { SavedExplorations } from './SavedExplorations';
 import {
-  assetsPath, exploration, post, workspaceUrl, type Ask, type Asset, type Evidence, type Gap, type Plan,
-  type Receipt, type Result, type Step,
+  assetsPath, exploration, hasObservationDetails, observationsPath, post, workspaceUrl,
+  type Ask, type Asset, type Gap, type Metric, type ObservationPage, type Plan, type Receipt, type Result, type Step,
 } from './exploration-api';
 
 const Waterfall = lazy(() => import('./ExplorationWaterfall'));
@@ -24,20 +26,41 @@ const metricNames: Record<string, string> = {
   revenue: '有效收入', valid_count: '可核算订单',
 };
 
-export function Exploration({ api, transfer, space, workspace, canUseGuides, canSave, canRegisterGap }: {
+type ExplorationProps = {
   api: Api; transfer: LibraryTransfer; space?: number; workspace?: number;
   canUseGuides: boolean; canSave: boolean; canRegisterGap: boolean;
-}) {
+};
+type SaveSelection = { kind: Asset['kind']; token: string };
+type SaveReceipt = Pick<Asset, 'id' | 'guide_id' | 'status' | 'version'>;
+
+function accessLost(cause: unknown) {
+  return cause instanceof ApiError && [401, 403, 404].includes(cause.status);
+}
+
+export function Exploration(props: ExplorationProps) {
+  const { api, space, workspace, canSave } = props;
+  const [scope, setScope] = useState({ api, space, workspace, canSave, key: 0 });
+  if (scope.api !== api || scope.space !== space || scope.workspace !== workspace || scope.canSave !== canSave) {
+    setScope({ api, space, workspace, canSave, key: scope.key + 1 });
+    return null;
+  }
+  return <ExplorationSession key={scope.key} {...props} />;
+}
+
+function ExplorationSession({ api, transfer, space, workspace, canUseGuides, canSave, canRegisterGap }: ExplorationProps) {
   const [question, setQuestion] = useState('');
   const [prepared, setPrepared] = useState<{ ask: Ask; plan: Plan }>();
-  const [result, setResult] = useState<Result>();
+  const [lastResult, setResult] = useState<Result>();
+  const [monitorRun, setMonitorRun] = useState<{ id: number; openedAt: number }>();
+  const [monitorRevision, setMonitorRevision] = useState(0);
   const [previous, setPrevious] = useState<{ question: string; answer: string }[]>([]);
   const [receipt, setReceipt] = useState<Receipt>();
-  const [citation, setCitation] = useState<Evidence>();
+  const [citation, setCitation] = useState<number>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState('');
-  const [saveKind, setSaveKind] = useState<Asset['kind']>();
-  const [saved, setSaved] = useState<{ kind: Asset['kind']; guide: number | null }>();
+  const [save, setSave] = useState<SaveSelection>();
+  const [saved, setSaved] = useState<SaveReceipt & { kind: Asset['kind'] }>();
+  const [assetDetail, setAssetDetail] = useState<number>();
   const [route, setRoute] = useSearchParams();
   const showAssets = route.get('explore.assets') === '1' || route.has('explore.history');
   function setShowAssets(show: boolean) {
@@ -54,7 +77,45 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
   const [revision, setRevision] = useState(0);
   const request = useRef<AbortController>(null);
 
-  useEffect(() => () => request.current?.abort(), []);
+  const recheckMonitor = useCallback(() => setMonitorRevision((value) => value + 1), []);
+  // 请求发起后若切回窗口，迟到的重跑结果也必须先复核。
+  useHistoryRecheck(true, recheckMonitor);
+  const monitorPath = monitorRun && monitorRun.openedAt !== monitorRevision ? observationsPath(monitorRun.id, 1) : null;
+  const monitorApi = useHistoryRequestApi(api);
+  const monitorAccess = useResource<ObservationPage>(monitorApi, monitorPath, monitorRevision);
+  const current = monitorPath && !monitorAccess.error ? monitorAccess.value : undefined;
+  const latest = current?.items[0];
+  const monitorObservation = !current?.authorization && latest && hasObservationDetails(latest) ? latest : undefined;
+  const result = monitorPath ? undefined : lastResult;
+
+  // 焦点恢复后只用本次监控回读的投影，原来的整答与引用不再保留。
+  useEffect(() => {
+    if (!monitorPath || !lastResult) return;
+    setResult(undefined);
+    setCitation(undefined);
+  }, [monitorPath, lastResult]);
+
+  useLayoutEffect(() => () => request.current?.abort(), []);
+
+  function clearResult() {
+    setPrepared(undefined);
+    setResult(undefined);
+    setMonitorRun(undefined);
+    setReceipt(undefined);
+    setCitation(undefined);
+    setSave(undefined);
+    setSaved(undefined);
+    setAssetDetail(undefined);
+  }
+
+  function invalidate(message: string) {
+    request.current?.abort();
+    request.current = null;
+    setLoading('');
+    clearResult();
+    setPrevious([]);
+    setError(message);
+  }
 
   async function act(label: string, operation: (signal: AbortSignal) => Promise<void>) {
     request.current?.abort();
@@ -66,15 +127,13 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
       await operation(controller.signal);
     } catch (cause) {
       if (controller.signal.aborted) return;
-      if (cause instanceof ApiError && [401, 403, 404].includes(cause.status)) {
-        setResult(undefined);
-        setPrevious([]);
-        setCitation(undefined);
-        setPrepared(undefined);
-      }
-      setError(errorMessage(cause));
+      if (accessLost(cause)) invalidate(errorMessage(cause));
+      else setError(errorMessage(cause));
     } finally {
-      if (!controller.signal.aborted) setLoading('');
+      if (request.current === controller) {
+        request.current = null;
+        setLoading('');
+      }
     }
   }
 
@@ -87,10 +146,7 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
       const last = { question: prepared.ask.question, answer: result.answer };
       setPrevious((rows) => [...rows.slice(-19), last]);
     }
-    setResult(undefined);
-    setPrepared(undefined);
-    setReceipt(undefined);
-    setSaved(undefined);
+    clearResult();
     void act('正在核对可用工具和查证范围…', async (signal) => {
       const plan = await post<Plan>(api, exploration + '/plan', ask, signal);
       setPrepared({ ask, plan });
@@ -109,6 +165,9 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
     });
   }
 
+  const source = citation === undefined ? undefined : result?.evidence[citation];
+  const saveable = result?.saveable ?? [];
+
   return <>
     <Panel title="经营查证">
       {canUseGuides && <GuidePrompts api={api} insert={(text) => setQuestion((old) => old ? old + '\n' + text : text)} />}
@@ -118,15 +177,23 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
           onChange={(event) => setQuestion(event.target.value)} /></Field>
         <div className="knowledge-actions">
           <Button type="submit" variant="primary" disabled={!question.trim() || Boolean(loading)}>查看查证计划</Button>
-          {result && <Button onClick={() => {
-            setResult(undefined); setPrepared(undefined); setReceipt(undefined); setSaved(undefined); setPrevious([]);
+          {(result || monitorObservation) && <Button onClick={() => {
+            request.current?.abort();
+            request.current = null;
+            setLoading('');
+            setError('');
+            clearResult();
+            setPrevious([]);
           }}>开始新对话</Button>}
-          {canSave && <Button aria-expanded={showAssets} onClick={() => setShowAssets(!showAssets)}>已保存路径</Button>}
+          {canSave && <Button aria-expanded={showAssets} onClick={() => {
+            setAssetDetail(undefined);
+            setShowAssets(!showAssets);
+          }}>已保存路径</Button>}
         </div>
       </form>
     </Panel>
     {loading && <p role="status" aria-live="polite">{loading}</p>}
-    {error && <Feedback error={error} />}
+    {error && citation === undefined && <Feedback error={error} />}
     {previous.length > 0 && <details>
       <summary>本次对话记录</summary>
       <ol>{previous.map((turn, index) => <li key={index}>
@@ -144,7 +211,7 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
         disabled={Boolean(loading) || question.trim() !== prepared.ask.question} onClick={run}>开始查证</Button>}
     </Panel>}
     {result && <ExplorationResult result={result} workspace={workspace} canRegisterGap={canRegisterGap}
-      openCitation={setCitation}>
+      openCitation={(index) => { setCitation(index); setError(''); }}>
       {result.draft && <section className="exploration-stop" aria-label="STOP 提案草稿">
         <h3>STOP 提案草稿</h3>
         <p>{result.draft.order_no} · {result.draft.action === 'pause_shipment' ? '暂停发货' : '标记高危'}</p>
@@ -159,52 +226,75 @@ export function Exploration({ api, transfer, space, workspace, canUseGuides, can
       {result.evidence.filter((item) => item.source === 'proposal' && typeof item.record_id === 'number')
         .map((item) => <ProposalActions key={item.record_id} api={api}
           id={Number(item.record_id)} workspace={workspace} />)}
-      {canSave && result.follow_up && (result.saveable === undefined || result.saveable.length > 0) && <div className="knowledge-actions">
-        {result.saveable && result.saveable.length < result.plan.length && <p>可保存的查证步骤：{
-          result.plan.filter((step) => result.saveable?.includes(step.tool)).map((step) => step.label).join('、')}
+      {canSave && result.follow_up && saveable.length > 0 && <div className="knowledge-actions">
+        {saveable.length < result.plan.length && <p>可保存的查证步骤：{
+          result.plan.filter((step) => saveable.includes(step.tool)).map((step) => step.label).join('、')}
         </p>}
-        <Button disabled={Boolean(loading)} onClick={() => setSaveKind('guide')}>保存为指导书</Button>
-        <Button disabled={Boolean(loading)} onClick={() => setSaveKind('monitor')}>保存为监控卡片</Button>
+        <Button disabled={Boolean(loading)} onClick={() => {
+          if (result.follow_up) setSave({ kind: 'guide', token: result.follow_up });
+        }}>保存为指导书</Button>
+        <Button disabled={Boolean(loading)} onClick={() => {
+          if (result.follow_up) setSave({ kind: 'monitor', token: result.follow_up });
+        }}>保存为监控卡片</Button>
       </div>}
-      {saved && <p role="status">{saved.kind === 'guide' ? <>
-        指导书已进入待启用流程。{' '}
-        <Link to={workspaceUrl('/knowledge/rule-assets', workspace, { ruleTab: 'guide', asset: String(saved.guide) })}>查看指导书</Link>
-      </> : '监控卡片已保存。'}</p>}
+      {saved && <div className="knowledge-actions">
+        <p role="status">{saved.kind === 'guide' ? <>
+          指导书已进入待启用流程。{' '}
+          <Link to={workspaceUrl('/knowledge/rule-assets', workspace, { ruleTab: 'guide', asset: String(saved.guide_id) })}>查看指导书</Link>
+        </> : '监控卡片已保存。'}</p>
+      </div>}
     </ExplorationResult>}
+    {monitorObservation && <Panel title="查证结果">
+      <div className="exploration-result">
+        {monitorObservation.metrics.length > 0 ? <ExplorationMetrics metrics={monitorObservation.metrics} />
+          : <p>当前没有可查看的监控指标。</p>}
+        <p>查看完整结果请重新查证。</p>
+      </div>
+    </Panel>}
     {canSave && showAssets && <SavedExplorations api={api} workspace={workspace} revision={revision}
-      onRun={(value) => { setPrepared(undefined); setResult(value); setReceipt(undefined); setSaved(undefined); }} />}
-    {citation?.document_id && citation.page_no && <WorkbenchDrawer title="引用原文" size="compare" onDismiss={() => setCitation(undefined)}>
-      <OriginalPage documentId={citation.document_id} filename={citation.filename ?? '原件'}
-        initialPage={citation.page_no} transfer={transfer}
-        evidence={citation.bbox ? [{ page_no: citation.page_no, bbox: citation.bbox, text: citation.excerpt ?? '' }] : []}
-        context={[]} onAccessLost={(message) => {
-          setCitation(undefined); setResult(undefined); setPrevious([]); setError(message);
-        }} />
-    </WorkbenchDrawer>}
-    {saveKind && result?.follow_up && <SavePath kind={saveKind} api={api} token={result.follow_up}
-      close={() => setSaveKind(undefined)} onSaved={(asset) => {
-        setSaved({ kind: saveKind, guide: asset.guide_id }); setSaveKind(undefined);
-        setShowAssets(true); setRevision((value) => value + 1);
+      detail={assetDetail} onDetail={setAssetDetail}
+      onRun={(value, assetId) => {
+        request.current?.abort();
+        request.current = null;
+        setLoading('');
+        setError('');
+        clearResult();
+        setMonitorRun({ id: assetId, openedAt: monitorRevision });
+        setResult(value);
+      }} />}
+    {source && <ExplorationSource key={citation} item={source} transfer={transfer}
+      close={() => { setCitation(undefined); setError(''); }} accessLost={invalidate}
+      error={error && <Feedback error={error} />} />}
+    {canSave && save && <SavePath api={api} selection={save}
+      close={() => setSave(undefined)} onInvalid={invalidate} onSaved={(asset) => {
+        setSaved({ ...asset, kind: save.kind });
+        setSave(undefined);
+        setShowAssets(true);
+        setRevision((value) => value + 1);
       }} />}
   </>;
 }
 
+function ExplorationMetrics({ metrics }: { metrics: (Metric & { label?: string })[] }) {
+  return <dl className="exploration-metrics">
+    {metrics.map((item) => <div key={item.code}>
+      <dt>{item.label ?? metricNames[item.code] ?? item.code}</dt>
+      <dd>{item.value == null ? '待补依据' : item.unit === '比例'
+        ? new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 }).format(Number(item.value))
+        : `${item.value} ${item.unit}`}</dd>
+    </div>)}
+  </dl>;
+}
+
 function ExplorationResult({ result, workspace, canRegisterGap, openCitation, children }: {
   result: Result; workspace?: number; canRegisterGap: boolean;
-  openCitation: (item: Evidence) => void; children: ReactNode;
+  openCitation: (index: number) => void; children: ReactNode;
 }) {
   const margin = result.metrics.find((item) => item.code === 'margin')?.value;
   return <Panel title="查证结果">
     <div className="exploration-result">
       <p aria-live="polite">{result.answer}</p>
-      {!!result.metrics.length && <dl className="exploration-metrics">
-        {result.metrics.map((item) => <div key={item.code}>
-          <dt>{metricNames[item.code] ?? item.code}</dt>
-          <dd>{item.value == null ? '待补依据' : item.unit === '比例'
-            ? new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 }).format(Number(item.value))
-            : `${item.value} ${item.unit}`}</dd>
-        </div>)}
-      </dl>}
+      {!!result.metrics.length && <ExplorationMetrics metrics={result.metrics} />}
       {margin && (result.chart?.some((item) => item.code === 'revenue') ?? false) &&
         <Suspense fallback={<p role="status">正在加载毛利图…</p>}>
           <Waterfall items={result.chart ?? []} margin={margin} />
@@ -213,7 +303,7 @@ function ExplorationResult({ result, workspace, canRegisterGap, openCitation, ch
         <h3>查证依据</h3>
         <ul className="exploration-evidence">{result.evidence.map((item, index) => <li
           key={`${item.source}-${item.record_id ?? item.document_id}-${item.evidence_id ?? index}`}>
-          {item.document_id ? <Button onClick={() => openCitation(item)}>
+          {item.document_id ? <Button onClick={() => openCitation(index)}>
             {item.filename} · 第 {item.page_no} 页
           </Button> : item.contract_no ? <Link to={workspaceUrl('/knowledge/contracts', workspace, {
             contract_no: item.contract_no, ...(item.source === 'contracts' && item.record_id
@@ -225,7 +315,8 @@ function ExplorationResult({ result, workspace, canRegisterGap, openCitation, ch
               ? <Link to={workspaceUrl('/business/inbox', workspace, { proposal: String(item.record_id) })}>
                 待办 {item.record_id}
               </Link> : <span>{item.title ?? item.order_no ?? item.record_id ?? item.source}</span>}
-          {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
+          {item.source === 'document' && item.read_only === true && <Tag>只读</Tag>}
+          {item.excerpt && <blockquote className="exploration-excerpt">{item.excerpt}</blockquote>}
         </li>)}</ul>
       </section>}
       <section aria-label="假设与限制">
@@ -287,34 +378,47 @@ function ProposalActions({ api, id, workspace }: { api: Api; id: number; workspa
   </section>;
 }
 
-function SavePath({ api, kind, token, close, onSaved }: {
-  api: Api; kind: Asset['kind']; token: string; close: () => void; onSaved: (row: Asset) => void;
+function SavePath({ api, selection, close, onInvalid, onSaved }: {
+  api: Api; selection: SaveSelection; close: () => void;
+  onInvalid: (message: string) => void; onSaved: (row: SaveReceipt) => void;
 }) {
+  const { kind, token } = selection;
   const [title, setTitle] = useState('');
   const [daily, setDaily] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const controller = useRef<AbortController>(null);
-  useEffect(() => () => controller.current?.abort(), []);
+  useLayoutEffect(() => () => controller.current?.abort(), []);
   return <FormDrawer title={kind === 'guide' ? '保存指导书' : '保存监控卡片'}
     dirty={Boolean(title.trim()) || daily} onDismiss={pending ? undefined : close}>
     <form className="form-stack" onSubmit={(event) => {
       event.preventDefault();
-      if (pending || !title.trim()) return;
+      if (controller.current || !title.trim()) return;
       const request = new AbortController();
       controller.current = request;
       setPending(true);
       setError('');
       const body = { kind, title, follow_up: token, ...(daily ? { daily } : {}) };
-      void post<Asset>(api, assetsPath, body, request.signal).then(onSaved)
-        .catch((cause: unknown) => { if (!request.signal.aborted) setError(errorMessage(cause)); })
-        .finally(() => { if (!request.signal.aborted) setPending(false); });
+      void post<SaveReceipt>(api, assetsPath, body, request.signal).then(onSaved)
+        .catch((cause: unknown) => {
+          if (request.signal.aborted) return;
+          if (accessLost(cause) || (cause instanceof ApiError && cause.status === 409)) onInvalid(errorMessage(cause));
+          else setError(errorMessage(cause));
+        })
+        .finally(() => {
+          if (!request.signal.aborted) {
+            controller.current = null;
+            setPending(false);
+          }
+        });
     }}>
       <Field label="名称"><input maxLength={120} value={title} required onChange={(event) => setTitle(event.target.value)} /></Field>
       {kind === 'monitor' && <label><input type="checkbox" checked={daily}
         onChange={(event) => setDaily(event.target.checked)} /> 委托系统每日按本次范围查证，停用卡片或退出本次登录可撤销</label>}
       {error && <Feedback error={error} />}
-      <Button type="submit" variant="primary" disabled={pending || !title.trim()}>{pending ? '保存中…' : '保存'}</Button>
+      <div className="knowledge-actions">
+        <Button type="submit" variant="primary" disabled={pending || !title.trim()}>{pending ? '保存中…' : '保存'}</Button>
+      </div>
     </form>
   </FormDrawer>;
 }

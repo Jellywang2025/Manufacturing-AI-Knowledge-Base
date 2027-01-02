@@ -1,15 +1,14 @@
-from time import perf_counter
-
 from fastapi import APIRouter, HTTPException, Request, Response
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
-from app.modules.exploration.authority import DENIED, ExploreContext, read_operation
-from app.modules.exploration.planning import READ
+from app.modules.exploration.authority import ExploreContext, WriteContext, read_operation
+from app.modules.exploration.planning import READ, SAVE
 from app.modules.exploration.reads import TIMEOUT, commit_with_budget, expired, statement_budget
 from app.modules.exploration.service import Complete, Exploration
-from app.modules.system.audit import audit
+from app.modules.exploration.source_review import ConfirmInput
+from app.modules.ontology.locks import sqlite_contention
 from app.spec07_ports import DraftInput, ExploreInput, JsonObject
 from app.web_authority import WebAuthority
 
@@ -63,9 +62,17 @@ async def query(
                 "evidence": [], "limitations": [TIMEOUT], "follow_up": None, "draft": None}
 
 
+@router.post("/confirmations", status_code=409)
+async def confirm_source(context: WriteContext, form: ConfirmInput) -> None:
+    """兼容旧客户端的请求格式。核权后直接拒绝，不读取原文或生成后续保存标识。"""
+    require(context, READ)
+    require(context, SAVE)
+    raise HTTPException(409, "凭证归属确认暂未开放，原文仅供查阅")
+
+
 @router.post("/drafts", status_code=201)
 async def draft(
-    request: Request, response: Response, context: ExploreContext, form: DraftInput,
+    request: Request, response: Response, context: WriteContext, form: DraftInput,
 ) -> JsonObject:
     response.headers["Cache-Control"] = "private, no-store"
     deadline = request.state.exploration_deadline
@@ -78,9 +85,9 @@ async def draft(
             db.rollback()
             if expired(error):
                 raise HTTPException(503, TIMEOUT) from None
-            if not isinstance(error, IntegrityError) and getattr(error.orig, "sqlite_errorcode", 0) not in {5, 517}:
-                raise
-            raise HTTPException(409, "草稿正在处理，请重新核对状态") from None
+            if sqlite_contention(error):
+                raise HTTPException(503, "存储繁忙，请稍后重试") from None
+            raise
         except TimeoutError:
             db.rollback()
             raise HTTPException(503, TIMEOUT) from None
@@ -91,16 +98,3 @@ async def draft(
         return await read_operation(request, deadline, lambda db: write(db, callback))
     except TimeoutError:
         raise HTTPException(503, TIMEOUT) from None
-    except HTTPException:
-        def record(db: Session) -> None:
-            with statement_budget(db, deadline):
-                audit(db, context.user_id, context.selected_workspace(), DENIED)
-                commit_with_budget(db, deadline)
-
-        if perf_counter() < deadline:
-            try:
-                await read_operation(request, deadline, record)
-            except (TimeoutError, DBAPIError) as error:
-                if not expired(error):
-                    raise
-        raise

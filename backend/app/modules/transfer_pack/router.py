@@ -31,6 +31,7 @@ from app.modules.transfer_pack.service import (
     apply_preview,
     bind_connector,
     canonical,
+    check_stored_guides,
     connector_views,
     create_export,
     create_preview,
@@ -72,6 +73,7 @@ def export(command: ExportCommand, context: WebContext, db: Database, request: R
 @router.get("/exports/{identifier}/download")
 def download(identifier: Id, context: WebContext, db: Database) -> Response:
     result = find(db, WebAuthority.capture(context).recheck(db), identifier, kind="export")
+    check_stored_guides(db, result)
     return Response(canonical(result.package), media_type="application/json; charset=utf-8", headers={
         "Content-Disposition": f'attachment; filename="factory-config-{identifier}.json"',
         "Cache-Control": "private, no-store",
@@ -133,8 +135,10 @@ def update_connector_binding(
 
 
 @router.get("/local-review")
-def list_review(context: WebContext, db: Database, limit: Limit = 20, offset: Offset = 0) -> JsonObject:
-    return review_page(db, context, limit=limit, offset=offset)
+def list_review(
+    context: WebContext, db: Database, limit: Limit = 20, offset: Offset = 0, release_only: bool = False,
+) -> JsonObject:
+    return review_page(db, context, limit=limit, offset=offset, release_only=release_only)
 
 
 @router.get("/local-review/{section}/{code}")

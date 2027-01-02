@@ -62,6 +62,8 @@ _ACTIONS = {
     "knowledge.space.create": "创建资料空间",
     "knowledge.space.update": "编辑资料空间",
     "knowledge.document.upload": "上传资料",
+    "knowledge.document.purpose": "核验资料用途",
+    "knowledge.document.purpose.denied": "资料用途登记被拒绝",
     "knowledge.document.replace": "上传资料新版本",
     "knowledge.document.status": "变更资料状态",
     "knowledge.document.delete": "删除资料",

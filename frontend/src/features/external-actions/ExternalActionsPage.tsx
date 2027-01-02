@@ -109,9 +109,11 @@ function Workbench({ context, workspace }: { context: PageContext; workspace: nu
   const from = params.get(prefix + '.from') ?? '';
   const to = params.get(prefix + '.to') ?? '';
   const listQuery = new URLSearchParams({ limit: String(size), offset: String((page - 1) * size) });
-  if (keyword) listQuery.set('q', keyword);
+  const visibleRows = tab === 'compensations' || tab === 'runs';
+  if (visibleRows || keyword) listQuery.set('q', keyword);
   const statuses = tab === 'grants' ? grantStates : tab === 'connectors' ? connectorStates : runStatus;
   if (status && Object.hasOwn(statuses, status)) listQuery.set('status', status);
+  if (tab === 'compensations' && !status) listQuery.set('status', 'compensation');
   if (/^\d{4}-\d{2}-\d{2}$/.test(from)) listQuery.set('from', from + 'T00:00:00+08:00');
   const end = dateEnd(to);
   if (end) listQuery.set('to', end);
@@ -160,8 +162,10 @@ function Workbench({ context, workspace }: { context: PageContext; workspace: nu
   const search = { keyword, onKeyword: (value: string) => update({ [prefix + '.q']: value, [prefix + '.page']: undefined }) };
   const filter = (field: string, value?: string) => update({ [prefix + '.' + field]: value, [prefix + '.page']: undefined });
   const errors = [control.error, templates.error, runs.error, connectors.error, grants.error, grantCommand.error];
-  const visibleRows = tab === 'compensations' || tab === 'runs';
-  return <div className="page-stack external-actions">
+  const ledger = visibleRows && !runs.pending && !runs.error ? runs.value : undefined;
+  const ledgerResult = ledger ? [tab, revision, listQuery.toString()].join(':') : undefined;
+  return <div className="page-stack external-actions" aria-busy={visibleRows ? runs.pending : undefined}
+    data-ledger-result={ledgerResult} data-ledger-total={ledger?.total}>
     <div className="page-heading"><h1>受控外部动作</h1></div>
     {control.value && !control.error && <ControlBar context={context} value={control.value} refresh={refresh}
       history={() => update({ externalControlHistory: '1' })} />}
@@ -197,7 +201,8 @@ function Workbench({ context, workspace }: { context: PageContext; workspace: nu
           onChange={(event) => update({ [prefix + '.to']: event.target.value, [prefix + '.page']: undefined })} />,
       ]}
       columns={[
-        { title: '销售订单', width: 196, render: (_, row) => <Button type="link" onClick={() => selectRun(row.id)}>{row.order_no}</Button> },
+        { title: '销售订单', width: 196, render: (_, row) => <Button type="link" onClick={() => selectRun(row.id)}
+          data-ledger-result={ledger?.items.includes(row) ? ledgerResult : undefined}>{row.order_no}</Button> },
         { title: '分步链路', width: 360, render: (_, row) => <StepChain run={row} /> },
         { title: '状态', width: 104, render: (_, row) => <Tag color={runColor(row.status)}>{runStatus[row.status]}</Tag> },
         { title: '提交时间', width: 180, render: (_, row) => dateLabel(row.created_at) },

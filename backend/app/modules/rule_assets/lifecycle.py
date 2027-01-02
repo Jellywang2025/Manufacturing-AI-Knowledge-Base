@@ -43,10 +43,11 @@ def mark_rule_change(db: Session, asset: Asset) -> None:
         db.info.setdefault("harness_rule_changes", set()).add((asset.workspace_id, asset.object_type))
 
 
-def card(asset: Asset) -> ActivationCard:
+def card(asset: Asset, title: str | None = None) -> ActivationCard:
     return ActivationCard(
         workspace_id=asset.workspace_id, asset_id=asset.id, version=asset.version,
-        kind=asset.kind, object_type=asset.object_type, title=asset.title, summary=asset.summary,
+        kind=asset.kind, object_type=asset.object_type, title=title if title is not None else asset.title,
+        summary=asset.summary,
         status=asset.status, created_at=as_utc(asset.updated_at),
     )
 
@@ -115,7 +116,7 @@ def check_version(asset: Asset, version: int, statuses: set[str]) -> None:
 
 def edit_asset(db: Session, context: PermissionContext, asset_id_: int, form: EditAsset) -> ActivationCard:
     require_author(context)
-    asset = lock_asset(db, context, asset_id_, READ)
+    asset, title = lock_asset(db, context, asset_id_, READ)
     check_version(asset, form.version, {"draft", "returned", "declined", "active", "disabled"})
     try:
         validate_content(asset.kind, asset.object_type, form.content)
@@ -128,23 +129,23 @@ def edit_asset(db: Session, context: PermissionContext, asset_id_: int, form: Ed
     actor = actor_id(context)
     save_snapshot(db, asset, actor, form)
     record(db, asset, actor, "edit")
-    return card(asset)
+    return card(asset, title)
 
 
 def submit_asset(db: Session, context: PermissionContext, asset_id_: int, version: int) -> ActivationCard:
     require_author(context)
-    asset = lock_asset(db, context, asset_id_, READ)
+    asset, title = lock_asset(db, context, asset_id_, READ)
     check_version(asset, version, {"draft"})
     asset.status, asset.updated_at = "pending", utc_now()
     record(db, asset, actor_id(context), "submit")
-    return card(asset)
+    return card(asset, title)
 
 
 def decide_asset(db: Session, context: PermissionContext, asset_id_: int, command: ActivationCommand) -> ActivationCard:
     require_decider(context)
     if command.reason and "\x00" in command.reason:
         raise HTTPException(422, "处置意见格式不正确")
-    asset = lock_asset(db, context, asset_id_, ACTIVATE)
+    asset, title = lock_asset(db, context, asset_id_, ACTIVATE)
     check_version(asset, command.version, {"pending"})
     asset.status = {"activate": "active", "return": "returned", "decline": "declined"}[command.action]
     asset.updated_at = utc_now()
@@ -153,14 +154,14 @@ def decide_asset(db: Session, context: PermissionContext, asset_id_: int, comman
         asset.activated_at = asset.updated_at
         mark_rule_change(db, asset)
     record(db, asset, actor_id(context), command.action, reason=command.reason)
-    return card(asset)
+    return card(asset, title)
 
 
 def disable_asset(db: Session, context: PermissionContext, asset_id_: int, command: DisableCommand) -> ActivationCard:
     permission = READ if context.is_fde_admin else ACTIVATE
     if not context.is_fde_admin:
         require_decider(context)
-    asset = lock_asset(db, context, asset_id_, permission)
+    asset, title = lock_asset(db, context, asset_id_, permission)
     check_version(asset, command.version, {"draft", "pending", "returned", "declined", "active"})
     if command.expected_status is not None and asset.status != command.expected_status:
         raise HTTPException(409, "资产状态或版本已变化，请刷新后重试")
@@ -176,4 +177,4 @@ def disable_asset(db: Session, context: PermissionContext, asset_id_: int, comma
         mark_rule_change(db, asset)
     asset.status, asset.updated_at = "disabled", utc_now()
     record(db, asset, actor_id(context), "disable", published=published)
-    return card(asset)
+    return card(asset, title)

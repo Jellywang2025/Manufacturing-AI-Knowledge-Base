@@ -67,6 +67,13 @@ def test_upgrade_06b_then_empty_reverse(migration_engine: Engine) -> None:
             migrate(db, revision)
             assert revisions(db) == {EXPLORATION if revision == "head" else revision}
             assert snapshot(db) == original
+        tables = set(sa.inspect(db).get_table_names())
+        assert tables.isdisjoint({"ledger_order_batch", "ledger_order_field", "ledger_order_state"})
+        if db.dialect.name == "postgresql":
+            assert not db.scalar(sa.text("""
+                SELECT count(*) FROM pg_trigger t JOIN pg_proc p ON t.tgfoid=p.oid
+                WHERE p.pronamespace='public'::regnamespace AND p.proname LIKE 'ledger%'
+            """))
         for target, removed in ((MARGIN, "exploration_asset"), (ACTIONS, "margin_policy"), (IDENTITY, "external_run")):
             migrate(db, target, downgrade=True)
             assert revisions(db) == {target}

@@ -24,7 +24,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.selectable import Subquery
+from sqlalchemy.sql.selectable import Select, Subquery
 
 from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import _ESCAPE, FINGERPRINT, ROW_NUMBER, RawWorkspace, _decode, _encode
@@ -241,6 +241,7 @@ def contract_rows(
     batch_id: int | None = None, customer_name: str | None = None,
     signed_from: date | None = None, signed_to: date | None = None,
     settlement_scope: PermissionContext | None = None, settlement_day: date | None = None,
+    matching_numbers: Select[Any] | None = None,
 ) -> Subquery | None:
     if not warehouse.available:
         return None
@@ -263,6 +264,12 @@ def contract_rows(
         )
         if source is None:
             continue
+
+        if matching_numbers is not None and len(projections) == 1:
+            # 区域订单只核对可见订单关联的合同。先缩小号码范围，再解析签约日。
+            # 多个绑定必须先按原始行及优先级消歧，不能提前排除其他绑定。
+            key = source.c[RawWorkspace.quality_field(binding.fields["contract_no"])]
+            source = select(source).where(trim(key, pg, matching=True).in_(matching_numbers)).offset(0).subquery()
 
         mapped = {name: source.c[RawWorkspace.quality_field(column)]
                   for name, column in binding.fields.items()}
@@ -340,6 +347,8 @@ def contract_rows(
         ).subquery()
         rows = select(combined).where(combined.c.preferred == 1).subquery()
     query = select(rows)
+    if matching_numbers is not None and len(projections) > 1:
+        query = query.where(rows.c.number.in_(matching_numbers))
     if signed_from is not None or signed_to is not None:
         if pg:
             # 批次内大量合同共享业务日。每个原始日期只校验一次，再以等值联接筛选。

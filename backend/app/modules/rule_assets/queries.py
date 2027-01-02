@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import Select, and_, func, literal, select
+from sqlalchemy import JSON, ColumnElement, Select, and_, case, func, literal, select
 from sqlalchemy.orm import Session, aliased
 
 from app.core.pagination import HistoryFilters, counted_page
@@ -14,9 +14,13 @@ from app.modules.rule_assets.access import (
     asset_scope,
     can_decide,
     can_review,
+    deferred_guide,
     draft_scope,
     exception_scope,
+    exploration_guide_titles,
     guide_scope,
+    join_exploration_guide_titles,
+    shared_title,
 )
 from app.modules.rule_assets.exceptions import business_day, exception_status
 from app.modules.rule_assets.models import Asset, AssetEvent, AssetVersion, OrderException
@@ -59,12 +63,15 @@ def pending(
     filters = safe_filters(filters or HistoryFilters(), frozenset({"pending"}))
     if not can_decide(context) or not context.allows(READ):
         return [], 0
+    titles = exploration_guide_titles(context.selected_workspace())
+    title = shared_title(Asset.title, titles)
     query = select(
         Asset.id, Asset.id.label("asset_id"), Asset.workspace_id, Asset.version, Asset.kind, Asset.object_type,
-        Asset.title, Asset.summary, Asset.status, Asset.updated_at.label("created_at"),
-    ).where(*asset_scope(context), draft_scope(context), Asset.status == "pending")
+        title.label("title"), Asset.summary, Asset.status, Asset.updated_at.label("created_at"),
+    ).where(*asset_scope(context), ~deferred_guide(), draft_scope(context), Asset.status == "pending")
     query = filters.apply(
-        query, at=Asset.updated_at, status=Asset.status, text=(Asset.title, Asset.summary),
+        join_exploration_guide_titles(query, titles),
+        at=Asset.updated_at, status=Asset.status, text=(title, Asset.summary),
     )
     rows, total = read_page(db, query, "created_at", limit=limit, offset=offset)
     return [ActivationCard.model_validate({key: value for key, value in row.items() if key != "id"}) for row in rows], total
@@ -84,22 +91,24 @@ def asset_list(
     status = Asset.status if reviewer else literal("active")
     join_version = Asset.version if reviewer else Asset.active_version
     updated = Asset.updated_at if reviewer else func.coalesce(Asset.activated_at, Asset.updated_at)
+    titles = exploration_guide_titles(context.selected_workspace())
+    title = shared_title(AssetVersion.title, titles)
     query = (
         select(
-            Asset.id, Asset.kind, Asset.object_type, Asset.source, AssetVersion.title, AssetVersion.summary,
+            Asset.id, Asset.kind, Asset.object_type, Asset.source, title.label("title"), AssetVersion.summary,
             status.label("status"), AssetVersion.version, Asset.active_version,
             updated.label("updated_at"), Asset.created_at,
         )
         .join(AssetVersion, and_(AssetVersion.asset_id == Asset.id, AssetVersion.version == join_version))
-        .where(*asset_scope(context), Asset.kind == kind)
+        .where(*asset_scope(context), ~deferred_guide(), Asset.kind == kind)
     )
     if reviewer:
         query = query.where(draft_scope(context))
     else:
         query = query.where(Asset.active_version.is_not(None))
     filtered = safe_filters(filters, ASSET_STATES).apply(
-        query, at=updated,
-        status=status, text=(AssetVersion.title, AssetVersion.summary),
+        join_exploration_guide_titles(query, titles), at=updated,
+        status=status, text=(title, AssetVersion.summary),
     )
     return read_page(db, filtered, "updated_at", limit=limit, offset=offset)
 
@@ -108,44 +117,68 @@ def asset_record(db: Session, context: PermissionContext, identifier: int) -> di
     reviewer = can_review(context)
     target = Asset.version if reviewer else Asset.active_version
     status = Asset.status if reviewer else literal("active")
+    titles = exploration_guide_titles(context.selected_workspace(), identifier)
+    title = shared_title(AssetVersion.title, titles)
     query = (
         select(
-            Asset.id, Asset.workspace_id, Asset.kind, Asset.object_type, Asset.source, AssetVersion.title,
+            Asset.id, Asset.workspace_id, Asset.kind, Asset.object_type, Asset.source, title.label("title"),
             AssetVersion.summary, AssetVersion.content, AssetVersion.version, status.label("status"),
             Asset.active_version, Asset.created_at,
             (Asset.updated_at if reviewer else Asset.activated_at).label("updated_at"),
         )
         .join(AssetVersion, and_(AssetVersion.asset_id == Asset.id, AssetVersion.version == target))
-        .where(*asset_scope(context), Asset.id == identifier)
+        .where(*asset_scope(context), ~deferred_guide(), Asset.id == identifier)
     )
     if reviewer:
         query = query.where(draft_scope(context))
-    row = db.execute(query).mappings().one_or_none()
+    row = db.execute(join_exploration_guide_titles(query, titles)).mappings().one_or_none()
     if row is None:
         raise HTTPException(404, "未找到可访问的规则或指导书")
     return with_times(row)
 
 
-def version_query(context: PermissionContext, identifier: int):
+def history_title(title: ColumnElement[str]) -> ColumnElement[str]:
+    return case((deferred_guide(), "历史指导书（暂停使用）"), else_=title)
+
+
+def history_summary():
+    return case((deferred_guide(), "仅保留版本与审批记录"), else_=AssetVersion.summary)
+
+
+def history_reason():
+    return case((deferred_guide(), None), else_=AssetEvent.reason)
+
+
+def version_query(context: PermissionContext, identifier: int, filters: HistoryFilters | None = None):
+    titles = exploration_guide_titles(context.selected_workspace(), identifier)
+    title = history_title(shared_title(AssetVersion.title, titles))
+    summary = history_summary()
     query = (
         select(
-            AssetVersion.id, AssetVersion.asset_id, AssetVersion.version, AssetVersion.title, AssetVersion.summary,
-            AssetVersion.content, AssetVersion.actor_id, AssetVersion.created_at,
+            AssetVersion.id, AssetVersion.asset_id, AssetVersion.version,
+            title.label("title"), summary.label("summary"),
+            case((deferred_guide(), literal({"steps": []}, type_=JSON)), else_=AssetVersion.content).label("content"),
+            AssetVersion.actor_id, AssetVersion.created_at,
         )
         .join(Asset, AssetVersion.asset_id == Asset.id)
         .where(*asset_scope(context), AssetVersion.asset_id == identifier)
     )
-    return query.where(draft_scope(context) if can_review(context) else published_version())
+    query = join_exploration_guide_titles(query, titles).where(
+        draft_scope(context) if can_review(context) else published_version(),
+    )
+    if filters is not None:
+        query = filters.apply(
+            query, at=AssetVersion.created_at, status=literal("recorded"),
+            actor=AssetVersion.actor_id, text=(title, summary),
+        )
+    return query
 
 
 def versions(
     db: Session, context: PermissionContext, identifier: int, filters: HistoryFilters, *, limit: int, offset: int,
 ) -> tuple[list[dict[str, Any]], int]:
     require_asset_history(db, context, identifier)
-    query = safe_filters(filters, frozenset({"recorded"})).apply(
-        version_query(context, identifier), at=AssetVersion.created_at, status=literal("recorded"),
-        actor=AssetVersion.actor_id, text=(AssetVersion.title, AssetVersion.summary),
-    )
+    query = version_query(context, identifier, safe_filters(filters, frozenset({"recorded"})))
     return read_page(db, query, "created_at", limit=limit, offset=offset)
 
 
@@ -169,15 +202,26 @@ def event_visibility(context: PermissionContext):
     ).correlate(AssetEvent).exists()
 
 
-def event_query(context: PermissionContext, identifier: int):
-    return (
+def event_query(context: PermissionContext, identifier: int, filters: HistoryFilters | None = None):
+    titles = exploration_guide_titles(context.selected_workspace(), identifier)
+    title = history_title(shared_title(AssetEvent.title, titles))
+    reason = history_reason()
+    query = (
         select(
             AssetEvent.id, AssetEvent.asset_id, AssetEvent.version, AssetEvent.action, AssetEvent.status,
-            AssetEvent.title, AssetEvent.reason, AssetEvent.actor_id, AssetEvent.created_at,
+            title.label("title"), reason.label("reason"),
+            AssetEvent.actor_id, AssetEvent.created_at,
         )
         .join(Asset, Asset.id == AssetEvent.asset_id)
         .where(*asset_scope(context), event_visibility(context), AssetEvent.asset_id == identifier)
     )
+    query = join_exploration_guide_titles(query, titles)
+    if filters is not None:
+        query = filters.apply(
+            query, at=AssetEvent.created_at, status=AssetEvent.status,
+            actor=AssetEvent.actor_id, text=(title, reason),
+        )
+    return query
 
 
 def require_asset_history(db: Session, context: PermissionContext, identifier: int) -> None:
@@ -189,10 +233,7 @@ def events(
     db: Session, context: PermissionContext, identifier: int, filters: HistoryFilters, *, limit: int, offset: int,
 ) -> tuple[list[dict[str, Any]], int]:
     require_asset_history(db, context, identifier)
-    query = safe_filters(filters, ASSET_STATES).apply(
-        event_query(context, identifier), at=AssetEvent.created_at, status=AssetEvent.status,
-        actor=AssetEvent.actor_id, text=(AssetEvent.title, AssetEvent.reason),
-    )
+    query = event_query(context, identifier, safe_filters(filters, ASSET_STATES))
     return read_page(db, query, "created_at", limit=limit, offset=offset)
 
 
@@ -241,12 +282,14 @@ def exception_view(row: OrderException) -> dict[str, Any]:
 
 
 def guides(db: Session, context: PermissionContext, object_type: str) -> list[GuideView]:
-    rows = db.execute(
-        select(Asset.id, AssetVersion.version, AssetVersion.title, AssetVersion.content)
+    titles = exploration_guide_titles(context.selected_workspace())
+    query = (
+        select(Asset.id, AssetVersion.version, shared_title(AssetVersion.title, titles), AssetVersion.content)
         .join(AssetVersion, and_(AssetVersion.asset_id == Asset.id, AssetVersion.version == Asset.active_version))
         .where(*guide_scope(context), Asset.kind == "guide", Asset.object_type == object_type)
-        .order_by(Asset.activated_at.desc(), Asset.id.desc()),
+        .order_by(Asset.activated_at.desc(), Asset.id.desc())
     )
+    rows = db.execute(join_exploration_guide_titles(query, titles))
     return [
         GuideView(
             asset_id=identifier, version=version, object_type=object_type, title=title,

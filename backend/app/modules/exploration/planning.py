@@ -52,7 +52,7 @@ UNSUPPORTED_PERIOD = re.compile(
 )
 OMITTED = "有一项超出当前授权，未执行该项。"
 UNCLEAR = "有一项业务对象或期间无法唯一确定，请补充该项的原单、地区或期间。"
-DOCUMENT = re.compile(r"条款|原文|补充协议|凭证编号|付款节点|合同.{0,10}(?:约定|依据)|(?:查询|查找).{0,5}文档")
+DOCUMENT = re.compile(r"条款|原文|补充协议|凭证|关键词|付款节点|合同.{0,10}(?:约定|依据)|(?:查询|查找).{0,5}文档")
 DELIVERY = re.compile(
     r"交付.{0,5}(?:多少|数量|进展|进度|情况)|已交|下单多少|订单.{0,6}(?:件|数量)|发了多少|"
     r"签收(?!后(?:能|可|重新|算出|核算|确认|的|实际|计算)*(?:毛利|利润|收入))|剩余.{0,5}件|欠多少件"
@@ -94,6 +94,7 @@ class Plan:
     scopes: dict[Tool, Route] | None = None
     policy_version: int | None = None
     limitations: tuple[str, ...] = ()
+    asset_id: int | None = None
 
     def only(self, tools: list[Tool]) -> "Plan":
         scopes = {tool: self.for_tool(tool).model_copy(update={"tools": [tool]}) for tool in tools if tool in BUSINESS_TOOLS}

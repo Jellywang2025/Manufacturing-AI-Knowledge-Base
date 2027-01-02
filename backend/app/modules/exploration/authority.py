@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from threading import BoundedSemaphore
 from time import perf_counter
 from typing import Annotated
@@ -16,7 +16,14 @@ from app.core.policy import (
 from app.infra.db import db_session
 from app.modules.exploration.models import ExplorationAsset
 from app.modules.exploration.planning import READ
-from app.modules.exploration.reads import ROUND_SECONDS, TIMEOUT, expired, statement_budget
+from app.modules.exploration.reads import (
+    ROUND_SECONDS,
+    TIMEOUT,
+    commit_with_budget,
+    expired,
+    statement_budget,
+)
+from app.modules.system.audit import audit
 from app.modules.system.models import utc_now
 from app.web_authority import Bearer
 
@@ -68,7 +75,8 @@ async def current_context(request: Request, credentials: Bearer) -> PermissionCo
     # 入站身份事务和 SQLite 会话门闩均须在模型调用前释放。
     request.state.exploration_started = perf_counter()
     path = request.url.path.rstrip("/")
-    if request.method in {"POST", "PUT"} and (path.endswith(("/drafts", "/assets", "/reauthorize")) or request.method == "PUT"):
+    writes = ("/drafts", "/assets", "/reauthorize", "/confirmations")
+    if request.method == "PUT" or request.method == "POST" and path.endswith(writes):
         seconds = 1
     elif path.endswith("/plan"):
         seconds = 3
@@ -102,6 +110,34 @@ async def current_context(request: Request, credentials: Bearer) -> PermissionCo
 
 
 ExploreContext = Annotated[PermissionContext, Depends(current_context)]
+
+
+async def audited_write(request: Request, context: ExploreContext) -> AsyncIterator[PermissionContext]:
+    """只处理通过入口鉴权后的 Web 业务拒绝。MCP 在工具交付事务核对自己的唯一回执。"""
+    try:
+        yield context
+    except HTTPException as refusal:
+        # 业务锁后重验也可能返回 401，须原样透传认证响应。
+        if refusal.status_code == 401 or not 400 <= refusal.status_code < 500 or context.user_id is None:
+            raise
+
+        # 路由内的业务会话已退出并回滚。仅使用入口核实的主体，不复用失败事务或请求正文。
+        deadline = request.state.exploration_deadline
+
+        def record(db: Session) -> None:
+            audit(db, context.user_id, context.workspace_id, DENIED)
+            commit_with_budget(db, deadline)
+
+        try:
+            await read_operation(request, deadline, record)
+        except Exception as error:
+            if expired(error):
+                raise HTTPException(503, TIMEOUT) from None
+            raise
+        raise
+
+
+WriteContext = Annotated[PermissionContext, Depends(audited_write, scope="function")]
 
 
 def asset_scope(context: PermissionContext):

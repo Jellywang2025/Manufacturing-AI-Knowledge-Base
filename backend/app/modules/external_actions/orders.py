@@ -1,5 +1,6 @@
 """订单按生效落仓映射和当前组织行域解析。"""
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -25,26 +26,25 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CTE
 
-from app.core.policy import PermissionContext, current_web_operation_condition
+from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import _ESCAPE, FINGERPRINT, ROW_NUMBER, RawWorkspace
 from app.modules.analytics.sql_guard import organization_filters
 from app.modules.analytics.warehouse import AnalyticsWarehouse
-from app.modules.external_actions.access import READ
+from app.modules.external_actions.ledger_source import (
+    IDENTITY_DIGITS,
+    MAX_SOURCE_ID,
+    order_mapping,
+    verified_orders,
+)
 from app.modules.external_actions.models import Run
 from app.modules.external_actions.versions import stamp
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_list_queries import trim
 from app.modules.knowledge.contract_projection_service import lock_mapping
-from app.modules.ontology.catalog import mapping_view
-from app.modules.ontology.facade import ontology_queries, read_landed_catalog
 from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.otc.facts import decimal_value
 from app.modules.system.models import AuditLog, as_utc
-from otc_domain_pack.mapping_schemas import Draft
-
-IDENTITY_DIGITS = "^[0-9]{1,10}$"
-MAX_SOURCE_ID = 2_147_483_647
 
 
 @dataclass(frozen=True)
@@ -100,21 +100,13 @@ def find_order(
     workspace = context.selected_workspace()
     if lock:
         lock_mapping(db, workspace)
-    if as_of is None:
-        mapping = ontology_queries(db, context).active_mapping()
-        visible_batches = None
-    else:
-        as_of = as_utc(as_of)
-        historical = db.scalar(
-            select(MappingVersion)
-            .where(
-                MappingVersion.workspace_id == workspace,
-                MappingVersion.created_at <= as_of,
-            )
-            .order_by(MappingVersion.created_at.desc(), MappingVersion.id.desc())
-            .limit(1)
-        )
-        mapping = mapping_view(historical) if historical else None
+    as_of = as_utc(as_of) if as_of is not None else None
+    resolved = order_mapping(db, context, as_of)
+    if resolved is None:
+        return None
+    mapping, draft = resolved
+    visible_batches = None
+    if as_of is not None:
         # 以完成审计作为录入证据，上传发起早于截止时间不表示内容当时已经可见。
         visible_batches = set(
             db.scalars(
@@ -133,13 +125,7 @@ def find_order(
                 )
             )
         )
-    if mapping is None:
-        return None
-    draft = Draft.model_validate(mapping.public_draft)
-    tables = {
-        binding.source.table_name for binding in draft.bindings if binding.object == "sales_orders"
-    }
-    with read_landed_catalog(db, context, source_tables=tables) as landed:
+    with verified_orders(db, context, draft, mapping.id, lock=lock) as (landed, raw, verified):
         source = AnalyticsWarehouse(landed, context, mapping, draft=draft)
         if visible_batches is None and number not in source.related_keys(
             "sales_orders", "sales_order_no", {number}
@@ -198,19 +184,30 @@ def find_order(
                 if not 1 <= batch <= MAX_SOURCE_ID or not 1 <= position <= MAX_SOURCE_ID:
                     raise HTTPException(409, "销售订单原单的批次或行号无效，请核对源数据")
                 identities = dict(zip(optional, map(_identity, extra), strict=True))
-                if (
-                    lock
-                    and db.scalar(
+                if lock:
+                    table = binding.source.table_name
+                    registered = landed.tables[table].batches[batch]
+                    if db.scalar(
                         select(IngestionBatch.id)
                         .where(
                             IngestionBatch.id == batch,
                             IngestionBatch.workspace_id == workspace,
+                            IngestionBatch.status == "completed",
+                            IngestionBatch.target_table == registered.target_table,
+                            IngestionBatch.sheet_name == registered.sheet_name,
+                            IngestionBatch.row_count == registered.row_count,
                         )
                         .with_for_update(read=True)
+                    ) is None:
+                        raise ValueError("原单批次已失效")
+                    # 与后续提交前的全量重读共用短事务，避免两次核验间回执被更正。
+                    physical = {layouts[batch] for item, layouts in verified if item.table == table and batch in layouts}
+                    if len(physical) != 1:
+                        raise ValueError("无法唯一定位原单布局")
+                    raw.lock_verified_row(
+                        table, physical.pop(), batch, position, registered.row_count, shape,
+                        (witness, order, contract, raw_amount, *extra),
                     )
-                    is None
-                ):
-                    return None
                 version = stamp(
                     [mapping.id, batch, position, witness, order, contract, raw_amount, extra]
                 )
@@ -238,6 +235,21 @@ def require_order(
     return order
 
 
+def source_identity(department, owner, postgres: bool) -> ColumnElement[bool]:
+    return and_(
+        _same_identity(department, Run.source_department, postgres),
+        _same_identity(owner, Run.source_owner, postgres),
+    )
+
+
+def organization_match(column, values: Collection[str], postgres: bool):
+    normalized = trim(column, postgres, matching=True).in_(values)
+    # 授权集合来自整数编号。单值先比原文，非标准空白仍走原规则，多值不重复绑定。
+    if len(values) == 1:
+        return or_(column.in_(values), normalized)
+    return normalized
+
+
 def order_scope(
     db: Session,
     context: PermissionContext,
@@ -245,14 +257,11 @@ def order_scope(
     require_unique: bool = False,
 ) -> ColumnElement[bool]:
     """按当前映射批量核对批次和行号，在 SQL 分页前处理可见性。"""
-    mapping = ontology_queries(db, context).active_mapping()
-    if mapping is None:
+    resolved = order_mapping(db, context)
+    if resolved is None:
         return false()
-    draft = Draft.model_validate(mapping.public_draft)
-    tables = {
-        binding.source.table_name for binding in draft.bindings if binding.object == "sales_orders"
-    }
-    with read_landed_catalog(db, context, source_tables=tables) as catalog:
+    mapping, draft = resolved
+    with verified_orders(db, context, draft, mapping.id) as (catalog, _, _):
         source = AnalyticsWarehouse(catalog, context, mapping, draft=draft)
         projections = []
         for binding in source.bindings("sales_orders"):
@@ -274,10 +283,11 @@ def order_scope(
                 if fields.get(name) in available
             )
             raw = catalog.quality_projection(
-                binding.source, sorted(columns), include_fingerprint=require_unique
+                binding.source, sorted(columns), include_fingerprint=require_unique,
             )
             if raw is None:
                 continue
+            raw = raw.prefix_with("NOT MATERIALIZED", dialect="postgresql")
             number = trim(
                 raw.c[RawWorkspace.quality_field(fields["sales_order_no"])],
                 catalog.postgres,
@@ -289,11 +299,11 @@ def order_scope(
                 else or_(
                     false(),
                     *(
-                        trim(
+                        organization_match(
                             raw.c[RawWorkspace.quality_field(item.field)],
+                            item.values,
                             catalog.postgres,
-                            matching=True,
-                        ).in_(item.values)
+                        )
                         for item in scope
                         if item.field in available
                     ),
@@ -336,14 +346,14 @@ def order_scope(
             )
         else:
             filters = ()
+        same_number = rows.c.number == func.replace(Run.order_no, _ESCAPE, _ESCAPE + "1")
         return (
             select(rows.c.batch)
             .where(
                 rows.c.batch == Run.source_batch,
                 rows.c.position == Run.source_position,
-                rows.c.number == func.replace(Run.order_no, _ESCAPE, _ESCAPE + "1"),
-                _same_identity(rows.c.department, Run.source_department, catalog.postgres),
-                _same_identity(rows.c.owner, Run.source_owner, catalog.postgres),
+                same_number,
+                source_identity(rows.c.department, rows.c.owner, catalog.postgres),
                 select(func.max(MappingVersion.id))
                 .where(MappingVersion.workspace_id == context.selected_workspace())
                 .correlate(None)
@@ -353,11 +363,3 @@ def order_scope(
             .correlate(Run)
             .exists()
         )
-
-
-def action_scope(db: Session, context: PermissionContext) -> tuple[ColumnElement[bool], ...]:
-    return (
-        Run.workspace_id == context.selected_workspace(),
-        current_web_operation_condition(context, READ),
-        order_scope(db, context),
-    )

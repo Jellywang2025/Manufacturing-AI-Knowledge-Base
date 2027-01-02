@@ -88,7 +88,9 @@ def position_order():
 
 def run_steps(db: Session, run: Run) -> list[Step]:
     # 每次状态变更由所属动作行锁串行化，步骤无需单独等待锁。
-    return list(db.scalars(select(Step).where(Step.run_id == run.id).order_by(*position_order())))
+    return list(db.scalars(select(Step).where(
+        Step.workspace_id == run.workspace_id, Step.run_id == run.id,
+    ).order_by(*position_order())))
 
 
 def step_view(step: Step, *, review_required: bool = False) -> JsonObject:
@@ -323,7 +325,9 @@ def scoped_run(
             raise HTTPException(404, "找不到当前空间的外部动作")
         try:
             run_order(db, row, authority, same_fact=False, lock_source=False)
-        except HTTPException:
+        except HTTPException as error:
+            if error.status_code == 503:
+                raise
             raise HTTPException(404, "找不到当前空间的外部动作") from None
 
     verify(run, current)

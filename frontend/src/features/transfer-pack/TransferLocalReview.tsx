@@ -1,4 +1,4 @@
-import { Alert, Button, Card, Descriptions, Input, Pagination, Select, Space, Spin, Tag } from 'antd';
+import { Alert, Button, Card, Descriptions, Input, Pagination, Popconfirm, Select, Space, Spin, Tag } from 'antd';
 import { useState } from 'react';
 import { BusinessTable } from '../../components/BusinessTable';
 import { WorkbenchDrawer } from '../../components/WorkbenchDrawer';
@@ -10,7 +10,8 @@ const paths = { ontology: '/data/mapping', metrics: '/data/metrics',
   guides: '/knowledge/rule-assets', milestones: '/fde/checklists' };
 type Review = { code: string; section: keyof typeof paths; status: 'pending' | 'bound';
   bound_id: number | null; occupied_id: number | null; version: number };
-type Page = { items: Review[]; total: number };
+type Page<Item> = { items: Item[]; total: number };
+type HistoricalBinding = { section: 'guides'; code: string; version: number; target_id: number };
 type Field = { code: string; name: string; kind?: string; options?: string[]; target?: string };
 type Choice = { id: number; name: string; revision: string; occupied_by?: string | null; version?: number;
   fields?: Field[]; relations?: Field[]; effective_on?: string; unit?: string; formula?: string; matches?: string[] };
@@ -22,18 +23,21 @@ type Detail = Review & { definition: { name?: string; title?: string; label?: st
 
 const pageSize = 20;
 const empty = (): Mapping => ({ fields: {}, relations: {} });
-const reviewPath = (item: Review) => root + '/local-review/' + item.section + '/' + encodeURIComponent(item.code);
+const reviewPath = (item: Pick<Review, 'section' | 'code'>) =>
+  root + '/local-review/' + item.section + '/' + encodeURIComponent(item.code);
 
 export function TransferLocalReview({ api, workspaceId, revision, refresh }: {
   api: Api; workspaceId: number; revision: number; refresh: () => void;
 }) {
   const [page, setPage] = useState(1);
   const [selected, choose] = useState<Review>();
-  const result = useResource<Page>(api, root + '/local-review?limit=20&offset=' + (page - 1) * pageSize, revision);
+  const [showRelease, setShowRelease] = useState(false);
+  const result = useResource<Page<Review>>(api, root + '/local-review?limit=20&offset=' + (page - 1) * pageSize, revision);
   const rows = result.value?.items ?? [];
   // 重新读取时列表暂空。保留抽屉中的选择版本，详情返回后才能提示换版并要求重选。
-  if (!selected && !rows.length && !result.error && page === 1) return null;
-  return <Card size="small" title="待补本地配置">
+  return <Card size="small" title="待补本地配置" extra={
+    <Button size="small" onClick={() => setShowRelease(true)}>核对历史指导书占用</Button>
+  }>
     {result.error && <Alert type="error" showIcon message={result.error} />}
     <BusinessTable<Review> id="transfer-local-review" rows={rows} rowKey={(row) => row.section + ':' + row.code}
       loading={result.pending} compact onRefresh={refresh} remote={{
@@ -47,7 +51,50 @@ export function TransferLocalReview({ api, workspaceId, revision, refresh }: {
       ]} />
     {selected && <ReviewDrawer key={workspaceId + ':' + selected.section + ':' + selected.code} api={api} workspaceId={workspaceId} item={selected}
       revision={revision} refresh={refresh} onClose={() => choose(undefined)} />}
+    {showRelease && <ReleaseDrawer key={workspaceId} api={api} revision={revision} refresh={refresh}
+      onClose={() => setShowRelease(false)} />}
   </Card>;
+}
+
+function ReleaseDrawer({ api, revision, refresh, onClose }: {
+  api: Api; revision: number; refresh: () => void; onClose: () => void;
+}) {
+  const [page, setPage] = useState(1);
+  const mutation = useMutation();
+  const result = useResource<Page<HistoricalBinding>>(api,
+    root + '/local-review?release_only=true&limit=' + pageSize + '&offset=' + (page - 1) * pageSize, revision);
+  const rows = result.error ? [] : result.value?.items ?? [];
+
+  async function release(row: HistoricalBinding) {
+    if (result.pending || result.error) return;
+    await mutation.run(async () => {
+      try {
+        await api(reviewPath(row) + '/binding?version=' + row.version, { method: 'DELETE' });
+      } finally {
+        if (rows.length === 1 && page > 1) setPage(page - 1);
+        refresh();
+      }
+    }, '已释放历史关联');
+  }
+
+  return <WorkbenchDrawer title="历史指导书占用" onDismiss={mutation.pending ? undefined : onClose}>
+    {result.error && <Alert type="error" showIcon message={result.error} />}
+    {mutation.result.error && <Alert type="error" showIcon message={mutation.result.error} />}
+    {mutation.result.message && <Alert type="success" showIcon message={mutation.result.message} />}
+    <BusinessTable<HistoricalBinding> id="transfer-historical-bindings" rows={rows} rowKey="code" compact
+      empty="当前工厂没有可释放的历史关联" loading={result.pending || mutation.pending}
+      onRefresh={() => { setPage(1); refresh(); }}
+      remote={{ total: result.value?.total ?? 0, page, size: pageSize, fixedSize: true, onPage: setPage }}
+      columns={[
+        { title: '便携编号', dataIndex: 'code' },
+        { title: '本地配置 ID', dataIndex: 'target_id' },
+        { title: '操作', render: (_, row) => <Popconfirm title={`确认解除对本地配置 #${row.target_id} 的历史占用？`}
+          okText="确认释放" cancelText="取消" onConfirm={() => release(row)}
+          disabled={result.pending || mutation.pending}>
+          <Button type="link" disabled={result.pending || mutation.pending}>释放关联</Button>
+        </Popconfirm> },
+      ]} />
+  </WorkbenchDrawer>;
 }
 
 function ReviewDrawer({ api, workspaceId, item, revision, refresh, onClose }: {

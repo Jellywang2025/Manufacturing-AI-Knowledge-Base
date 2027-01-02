@@ -12,6 +12,87 @@ from app.modules.knowledge.review_types import RecognitionPage
 PLAN = Plan(Route(tools=["documents"]), date(2026, 12, 1), 1)
 
 
+def test_certificate_number_selects_evidence_within_one_contract() -> None:
+    [request] = requested_terms("查 PACT-001 的交付复核凭证编号：RC-9 原文", PLAN)
+    assert request.keys == {"PACT-001"}
+    good = "交付复核凭证编号 RC-9。"
+    assert request.matches("附件.md", "合同编号：PACT-001\n" + good)
+    assert not request.matches("PACT-002.md", good)
+    assert request.matches_evidence(good)
+    assert not request.matches_evidence("交付复核凭证编号 RC-92。")
+    assert not request.matches_evidence("交付复核凭证编号 RC-9-2，另见 RC-9。")
+    [ambiguous] = requested_terms("PACT-001 和 PACT-002 的交付复核凭证编号 RC-9 原文", PLAN)
+    assert not ambiguous.matches("PACT-001.md", good)
+
+
+def test_shared_sentence_keeps_all_complete_certificate_numbers() -> None:
+    text = "交付复核凭证编号 R-1、R-2 和验收签字凭证号 V-8"
+    targets = requested_terms(f"查 PACT-003 的{text}，另查违约金条款", PLAN)
+    assert all(item.keys == {"PACT-003"} for item in targets)
+    numbered = {target.certificate: target for target in targets if target.certificate}
+    assert numbered.keys() == {"R-1", "R-2", "V-8"}
+    assert any(target.certificate is None and target.topics == [{"违约金"}] for target in targets)
+    for target in numbered.values():
+        assert target.matches_evidence(text)
+        assert target.matches_evidence("交付复核凭证编号 V-8 和验收签字凭证号 R-1、R-2")
+    assert {n for n, t in numbered.items() if t.matches_evidence("交付复核凭证号 R-1")} == {"R-1"}
+    assert {n for n, t in numbered.items() if t.matches_evidence("验收签字凭证编号 V-8")} == {"V-8"}
+    separate = requested_terms("查 A-1 交付复核凭证号 V-8；查 B-2 验收签字凭证编号 V-8", PLAN)
+    assert [target.keys for target in separate] == [{"A-1"}, {"B-2"}]
+    assert all(target.matches_evidence("验收签字凭证号 V-8") for target in separate)
+    assert not separate[0].matches("B-2.md", "验收签字凭证号 V-8")
+    assert not separate[1].matches("A-1.md", "交付复核凭证号 V-8")
+    pair = requested_terms("查 A-1 的交付复核凭证号 R-1、B-2 的验收签字凭证号 V-8", PLAN)
+    assert [target.keys for target in pair] == [{"A-1"}, {"B-2"}]
+    [ambiguous] = requested_terms("查 A-1、B-2 的交付复核凭证号 R-1", PLAN)
+    assert not ambiguous.matches("A-1.md", text)
+
+
+@pytest.mark.parametrize("label", ["验收签字", "交付复核"])
+def test_numbered_anchor_is_retrieved_without_classifying_the_relationship(label: str) -> None:
+    other = "交付复核" if label == "验收签字" else "验收签字"
+    [request] = requested_terms(f"查 A-1 的{label}登记使用的凭证编号 R-1 原文", PLAN)
+    assert request.keys == {"A-1"}
+    assert request.matches_evidence(f"{label}（凭证号 R-1）")
+    assert request.matches_evidence(f"{other}凭证号 R-1")
+    assert request.matches_evidence(f"{label}凭证号 R-11 和{other}凭证号 R-1")
+    assert request.matches_evidence(f"{label}已确认。凭证号 R-1")
+    assert not request.matches_evidence(f"{label}凭证号 R-11")
+
+
+def test_number_list_keeps_each_explicit_contract() -> None:
+    targets = requested_terms(
+        "查 A-1 的交付复核凭证号 R-1 和 R-2 和 B-2 的验收签字（凭证号 R-1）及违约金条款", PLAN,
+    )
+    assert [(r.keys, r.certificate) for r in targets] == [
+        ({"A-1"}, "R-1"), ({"A-1"}, "R-2"), ({"B-2"}, "R-1"), ({"B-2"}, None),
+    ]
+    assert targets[-1].topics == [{"违约金"}]
+    excerpt = "交付复核凭证编号 R-1 和 R-2"
+    assert all(r.matches_evidence(excerpt) for r in targets[:3])
+    assert not targets[2].matches("A-1.md", excerpt)
+    [ambiguous] = requested_terms("查 A-1 和 B-2 的交付复核凭证编号 R-1", PLAN)
+    assert not ambiguous.matches("A-1.md", excerpt)
+
+
+@pytest.mark.parametrize("phrase", [
+    "验收签字条款（凭证号 AC-7）", "验收签字，核对对应的凭证编号 AC-7", "凭证号 AC-7 的验收签字",
+])
+def test_legacy_wordings_retrieve_the_same_complete_number(phrase: str) -> None:
+    [request] = requested_terms(f"查 A-1 的{phrase}原文", PLAN)
+    assert request.matches_evidence("验收签字凭证号 AC-7。")
+    assert request.matches_evidence("交付复核凭证编号 AC-7。")
+    assert not request.matches_evidence("验收签字凭证号 AC-8。")
+
+
+def test_unnumbered_delivery_certificate_requires_the_full_topic() -> None:
+    [target] = requested_terms("查 A-1 的交付复核凭证原文", PLAN)
+    assert target.topics == [{"交付复核凭证"}]
+    [unclear] = requested_terms("查 A-1 的凭证号 R-1 对应的验收签字和交付复核原文", PLAN)
+    assert unclear.matches_evidence("交付复核凭证编号 R-1")
+    assert unclear.matches_evidence("验收签字凭证编号 R-1")
+
+
 @pytest.mark.parametrize(("filename", "identity"), [
     ("PACT-001.md", "# PACT-002"),
     ("PACT-001.md", "## 合同 PACT-002：违约金条款"),
