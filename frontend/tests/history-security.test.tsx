@@ -3,6 +3,9 @@ import userEvent from '@testing-library/user-event';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { expect, test, vi } from 'vitest';
 import { App } from '../src/app/App';
+// 先加载映射页及其画布依赖，避免首次编译模块占用界面等待时间。
+// 仍由 App 走实际路由，每个用例独立读取当前身份、版本和权限。
+import '../src/features/ontology/open/OpenOntologyPage';
 
 type Reply = (url: URL, options?: RequestInit) => Response | Promise<Response>;
 

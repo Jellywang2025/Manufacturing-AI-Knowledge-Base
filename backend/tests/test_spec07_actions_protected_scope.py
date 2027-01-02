@@ -130,6 +130,7 @@ class Gateway:
 
 @pytest.fixture
 def gateway(monkeypatch: pytest.MonkeyPatch) -> Iterator[Gateway]:
+    monkeypatch.setenv("MAKB_EXTERNAL_EVIDENCE_ORIGINS", ORIGIN)
     external = Gateway()
 
     class Handler(BaseHTTPRequestHandler):
@@ -337,6 +338,7 @@ def test_ac01_notification_without_bound_scope_cannot_enable(
     item = scope_case.create()
     gateway.proof = proof
     denied = scope_case.verify(item)
+    assert gateway.proofs == [FIRST]
     assert gateway.writes == []
     assert_status(denied, 409)
     detail = scope_case.detail(item["id"])

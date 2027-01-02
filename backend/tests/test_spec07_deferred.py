@@ -36,6 +36,9 @@ from tests.test_spec07_exploration_protected import (
     metrics,
     sandbox,
 )
+from tests.test_spec07_exploration_protected import (
+    site as protected_site,
+)
 from tests.test_spec07_transfer_protected import exported
 from tests.test_system_contract import API, JsonObject, OpenClient, admin_token, assert_status
 
@@ -54,6 +57,7 @@ GENERAL_FILENAME = "巡检作业规程.md"
 GENERAL_EXCERPT = "设备点检周期为七天，工位记录编号 ZXOPS941。"
 GENERAL_QUESTION = "查巡检作业规程原文，关键词 设备点检周期"
 BUSINESS_ROWS = (ExplorationAsset, AssetEvent, Asset, AssetVersion, GuideEvent)
+operating_case = protected_site
 
 
 @pytest.fixture
@@ -381,7 +385,8 @@ def test_reviewed_general_document_keeps_private_title_and_published_guide(case:
     assert all("ZXOPS941" not in str(data) and GENERAL_EXCERPT not in str(data) for data in (shared, visible))
 
 
-def test_ordinary_receivables_monitor_keeps_its_run_and_disable(case: Site) -> None:
+def test_ordinary_receivables_monitor_keeps_its_run_and_disable(operating_case: Site) -> None:
+    case = operating_case
     owner, reader = case.sign_in("财务总监"), case.sign_in("销售总监")
     baseline = lookup(case, owner, RECEIVABLE_QUESTION)
     monitor = save(case, owner, baseline, "普通回款监控", kind="monitor")

@@ -252,11 +252,13 @@ def test_ac03_cross_channel_concurrent_stop_has_one_pending_card(
             await assert_tool_denied(assistant, DRAFT, {**proposed, "fact_version": "red62-stale"})
             assert web.business_writes(site) == initial
 
-            # Web 与 MCP 刻意用不同请求键，仍须按同原单、事实与动作防重。
-            via_web, via_mcp = await asyncio.gather(
-                asyncio.to_thread(site.client.post, web.DRAFTS, headers=chair, json=proposed),
-                assistant.call_tool(DRAFT, {**proposed, "idempotency_key": "red62-mcp-race"}),
-            )
+            # 两端并发访问同一个服务。建数用的 TestClient 属于另一实例，
+            # 直接用它提交会让两个独立的 SQLite 会话锁同时保护同一文件。
+            async with httpx.AsyncClient(base_url=origin, trust_env=False) as client:
+                via_web, via_mcp = await asyncio.gather(
+                    client.post(web.DRAFTS, headers=chair, json=proposed),
+                    assistant.call_tool(DRAFT, {**proposed, "idempotency_key": "red62-mcp-race"}),
+                )
             assert_status(via_web, 201, 409)
             receipts: list[JsonObject] = []
             if via_web.status_code == 201:

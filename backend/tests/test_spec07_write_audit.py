@@ -48,7 +48,13 @@ DRAFT_CREATED = "exploration.draft.create"
 
 
 @pytest.fixture
-def audit_site(open_client: OpenClient, isolated_env: dict[str, str]) -> Iterator[Site]:
+def audit_site(
+    open_client: OpenClient, isolated_env: dict[str, str], request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Site]:
+    # 纯经营用例不消费扫描件，避免识别和索引轮流抢占 SQLite 的唯一连接。
+    if "reference_document" not in request.fixturenames:
+        monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
     with open_client() as client:
         client.base_url = "https://testserver"
         yield sandbox(client, admin_token(client, isolated_env), "hx-e1293-audit")
@@ -198,8 +204,21 @@ def test_monitor_current_update_then_stale_update_audits_once(
     assert_audit(site, observer, since, stale, (DENIED,), role=role)
 
 
+@pytest.fixture
+def reference_document(audit_site: Site) -> tuple[str, str, str]:
+    # 通过上传入口等到原件识别、索引完成，再核验同一工作空间的一成一拒。
+    contract = "PACT-285"
+    old = "凭证号 RV-85 对应验收签字的旧记载有误。"
+    corrected = "更正：凭证号 RV-85 对应到货交接复核。"
+    original = f"合同编号：{contract}\n{old}\n{corrected}"
+    seed_documents(
+        audit_site, [["poc-a", "east", contract, f"{contract}:p1", original, old, True]], plant="poc-a",
+    )
+    return contract, old, corrected
+
+
 def test_reference_only_guide_save_is_denied_and_audited(
-    audit_site: Site, observer: sessionmaker[Session],
+    audit_site: Site, observer: sessionmaker[Session], reference_document: tuple[str, str, str],
 ) -> None:
     site = audit_site
     role = "财务总监"
@@ -214,13 +233,7 @@ def test_reference_only_guide_save_is_denied_and_audited(
     assert_audit(site, observer, since, saved, (ASSET_CREATED,), role=role,
                  resource_id=saved.json()["id"])
 
-    contract = "PACT-285"
-    old = "凭证号 RV-85 对应验收签字的旧记载有误。"
-    corrected = "更正：凭证号 RV-85 对应到货交接复核。"
-    original = f"合同编号：{contract}\n{old}\n{corrected}"
-    seed_documents(
-        site, [["poc-a", "east", contract, f"{contract}:p1", original, old, True]], plant="poc-a",
-    )
+    contract, old, corrected = reference_document
     lookup = site.client.post(QUERY, headers=finance, json=site.question(
         f"查 {contract} 的凭证号 RV-85 原文", space_id=site.seed["knowledge_space_id"],
     ))

@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 from app.modules.exploration.models import ExplorationAsset
 from app.modules.exploration.planning import BUSINESS_TOOLS, Plan, Route, Tool
@@ -8,7 +8,8 @@ from app.spec07_ports import ExploreInput
 
 def next_business_day(now: datetime) -> datetime:
     day = now.astimezone(BUSINESS_TZ).date() + timedelta(days=1)
-    return datetime.combine(day, time.min, BUSINESS_TZ)
+    # 按营业日取零点，再转为队列使用的 UTC。SQLite 写入时会丢弃时区偏移。
+    return datetime.combine(day, time.min, BUSINESS_TZ).astimezone(UTC)
 
 
 def saved_input(row: ExplorationAsset, day: date) -> tuple[ExploreInput, Plan]:

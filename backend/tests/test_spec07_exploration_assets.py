@@ -526,6 +526,16 @@ def test_partial_result_only_grants_verified_steps_to_m4(site: Site, monkeypatch
     assert_status(changed, 409)
 
 
+@pytest.mark.parametrize(("instant", "due"), [
+    ("2027-01-02T15:59:59+00:00", "2027-01-02T16:00:00+00:00"),
+    ("2027-01-02T16:00:00+00:00", "2027-01-03T16:00:00+00:00"),
+])
+def test_next_monitor_midnight_uses_utc_storage(instant: str, due: str) -> None:
+    from app.modules.exploration.asset_paths import next_business_day
+
+    assert next_business_day(datetime.fromisoformat(instant)).isoformat() == due
+
+
 def test_explicit_daily_monitor_runs_after_session_expiry(site: Site, pytestconfig: pytest.Config) -> None:
     from app.modules.exploration.monitor import revoke_session
     from app.modules.system.models import User

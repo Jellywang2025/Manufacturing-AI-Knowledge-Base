@@ -1,8 +1,6 @@
 """从已装配应用的正式来源收集事务事件。源模块不依赖 Harness。"""
 
 from collections import defaultdict
-from collections.abc import Callable
-from datetime import datetime
 from typing import Any
 
 from pydantic import JsonValue
@@ -67,7 +65,7 @@ def changes_for(db: Session, row: object) -> list[Change]:
     return []
 
 
-def install(factory: sessionmaker[Session], bus: EventBusPort, clock: Callable[[], datetime]) -> None:
+def install(factory: sessionmaker[Session], bus: EventBusPort) -> None:
     def collect(db: Session, _flush_context: Any) -> None:
         transaction = db.get_nested_transaction() or db.get_transaction()
         bucket: set[Change] = db.info.setdefault(CHANGES, {}).setdefault(transaction, set())
@@ -102,7 +100,7 @@ def install(factory: sessionmaker[Session], bus: EventBusPort, clock: Callable[[
         # 通用规则变更覆盖整个场景，本单特批只重评绑定的原单。两者均不改变来源世代。
         for workspace, risk, *original in db.info.pop(RULE_CHANGES, set()):
             by_workspace[workspace][risk].add(original[0] if original else None)
-        now = clock()
+        now = db.info["harness_clock"]()
         for workspace, affected in sorted(by_workspace.items()):
             # 新认领可能来自原提案人无权查看的银行回单。沿用消费端提案在前的锁序，
             # 只让该原单的旧行域证明立即失效，等 Worker 按键重新核权后再放行。
