@@ -1,9 +1,10 @@
 """华兴 OTC 合成业务材料，日期以运行时上海业务日为基准。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from typing import Literal
 
+from app.modules.otc.sandbox import additional_otc_rows
 from ontology_core.schema import SourceRef
 from otc_domain_pack.mapping_schemas import Binding, Draft, Join
 from otc_domain_pack.mapping_templates import OBJECTS
@@ -32,13 +33,13 @@ def sheets(
     orders = (
         "sales_order_no", "contract_no", "opportunity_no", "customer_no", "product_code",
         "order_quantity", "order_amount", "promised_date", "owner_user_id", "department_id",
-        "reference_letter_no", "reference_delivery_date", "reference_letter_effective",
+        "reference_letter_no", "reference_delivery_date", "reference_letter_effective", "consignee_name",
     )
     shipments = (
         "shipment_no", "sales_order_no", "shipped_date", "shipped_quantity",
         "customer_signed_at", "signed_quantity",
     )
-    return (
+    data = (
         Sheet("hx_customers", "customers", ("customer_no", "customer_name"), (
             ("HX-C01", "华兴样例客户甲"), ("HX-C02", "华兴样例客户乙"),
         )),
@@ -53,9 +54,9 @@ def sheets(
         ), (("HX-CRM01", "HX-C01", "HX-HT001", "已签约"),)),
         Sheet("hx_sales_orders", "sales_orders", orders, (
             ("SO-001", "HX-HT001", "HX-CRM01", "HX-C01", "HX-P01", 1000, 1_200_000,
-             day(-9), sales_id, sales_dept, "HX-LF01", day(9), "否"),
+             day(-9), sales_id, sales_dept, "HX-LF01", day(9), "否", None),
             ("SO-002", "HX-HT002", None, "HX-C02", "HX-P01", 90, "180000.01",
-             day(-8), sales_id, sales_dept, None, None, None),
+             day(-8), sales_id, sales_dept, None, None, None, None),
         )),
         Sheet("hx_work_orders", "work_orders", (
             "work_order_no", "production_mode", "product_code", "completed_quantity", "completed_date",
@@ -78,6 +79,8 @@ def sheets(
         ), (("HX-PAY01", "HX-INV01", "HX-HT001", day(-40), 0),
             ("HX-PAY02", "HX-INV02", "HX-HT002", day(-30), 0))),
     )
+    extra = additional_otc_rows(today, sales=(sales_id, sales_dept), finance=(finance_id, finance_dept))
+    return tuple(replace(sheet, rows=sheet.rows + extra.get(sheet.sheet_name, ())) for sheet in data)
 
 
 def mapping(data: tuple[Sheet, ...]) -> Draft:

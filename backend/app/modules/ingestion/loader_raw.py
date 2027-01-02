@@ -419,6 +419,8 @@ def land_scheduled_batch(
     }
     batch.status = "completed"
     batch.row_count = len(rows)
+    if notify := db.info.get("batch_completed"):
+        notify(db, batch)
     audit(db, context.user_id, workspace, "ingestion.batch.completed", batch.id, before=before,
           after={**before, "status": batch.status, "row_count": batch.row_count})
 
@@ -551,6 +553,8 @@ def land_batch(
         current.status = "completed"
         current.row_count = len(rows)
         current.storage_key = storage_key
+        if notify := db.info.get("batch_completed"):
+            notify(db, current)
         audit(
             db, context.user_id, workspace_id, "ingestion.batch.completed", batch_id,
             before=before, after={**before, "status": current.status, "row_count": len(rows)},

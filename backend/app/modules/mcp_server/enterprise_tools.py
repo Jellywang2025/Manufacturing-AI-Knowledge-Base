@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 from mcp.types import Tool, ToolAnnotations
+from pydantic import BaseModel
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
@@ -37,31 +38,41 @@ from app.modules.mcp_server.schemas import (
     Warning,
 )
 from app.modules.system.service import effective_model
+from app.spec07_ports import DraftInput, ExploreInput, MarginQuery
 
 PLAYBOOK_READ = "analytics:playbook:read"
 RECEIVABLE_METRICS = "analytics:metric:receivables"
-TOOL_ACCESS: dict[str, tuple[str, type[ToolInput]]] = {
+TOOL_ACCESS: dict[str, tuple[str, type[BaseModel]]] = {
     "query_orders": (READ, ToolInput),
     "query_receivables": (READ, ToolInput),
     "query_metrics": (READ, ToolInput),
     "search_documents": (KNOWLEDGE_READ, SearchInput),
     "analyze_otc": (PLAYBOOK_READ, AnalysisInput),
+    "explore_business": ("exploration:read", ExploreInput),
+    "query_margin": ("margin:read", MarginQuery),
+    "draft_stop": ("exploration:draft", DraftInput),
 }
-
 
 def list_tools(context: PermissionContext) -> list[Tool]:
     return [
         Tool(
             name=name,
-            title=TOOL_LABELS[name],
-            description=f"按当前企业工作空间和已授权范围查看{TOOL_LABELS[name]}。",
+            title=TOOL_LABELS.get(name, name),
+            description=(
+                "显式创建待人工确认的 STOP 提案。只接收已核验的原单及事实版本。"
+                if name == "draft_stop"
+                else f"按当前企业工作空间和已授权范围查看{TOOL_LABELS.get(name, name)}。"
+            ),
             inputSchema=form.model_json_schema(),
             annotations=ToolAnnotations(
-                readOnlyHint=True, destructiveHint=False, openWorldHint=False
+                readOnlyHint=name != "draft_stop", destructiveHint=False, openWorldHint=False,
+                idempotentHint=True if name == "draft_stop" else None,
             ),
         )
         for name, (permission, form) in TOOL_ACCESS.items()
-        if context.allows(permission)
+        if context.allows(permission) and (
+            name != "draft_stop" or (context.user_id is not None and not context.is_fde_admin and context.allows(READ))
+        )
     ]
 
 
@@ -342,6 +353,12 @@ class DocumentSearch:
 
 
 def unlocated_gap_limit(tool: str, result: dict[str, Any]) -> str:
+    if tool == "explore_business":
+        return "按本轮查证计划和可核验依据解释结果。未定位的缺口暂不计入结论。"
+    if tool == "query_margin":
+        return "有完整收入及成本依据的订单才纳入毛利计算，缺依据项保持待补。"
+    if tool == "draft_stop":
+        return "草稿等待责任人核对原单和业务依据。本回执仅确认草稿状态。"
     if tool == "query_orders":
         orders = result["rows"]
         verified = sum(row["unshipped_quantity"] is not None for row in orders)

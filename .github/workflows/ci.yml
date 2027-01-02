@@ -70,12 +70,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     outputs:
       shard_0: ${{ steps.fast.outputs.shard_0 }}
       shard_1: ${{ steps.fast.outputs.shard_1 }}
       shard_2: ${{ steps.fast.outputs.shard_2 }}
       shard_3: ${{ steps.fast.outputs.shard_3 }}
+      shard_4: ${{ steps.fast.outputs.shard_4 }}
+      shard_5: ${{ steps.fast.outputs.shard_5 }}
+      shard_6: ${{ steps.fast.outputs.shard_6 }}
+      shard_7: ${{ steps.fast.outputs.shard_7 }}
     defaults:
       run:
         working-directory: backend
@@ -177,6 +181,7 @@ jobs:
           uv run pytest -m "slow and sqlite_slow" -rs
       - name: PostgreSQL system concurrency and frozen authorization contract
         run: |
+          export MAKB_S1_REPAIR4_POSTGRES_URL="$MAKB_SYSTEM_TEST_POSTGRES_URL"
           uv run python -m pytest -p tests.test_system_04a_postgres -m "slow and system_postgres" -rs
           uv run python -m pytest -p tests.test_system_04a_postgres tests/test_system_04a_security_contract.py -rs
       - name: Start four containers and rehearse online backup and restore

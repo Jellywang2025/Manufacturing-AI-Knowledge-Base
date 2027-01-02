@@ -212,7 +212,12 @@ def test_source_transaction_to_both_inboxes_and_assistant_decision(case: Case):
     assert cash["impact"]["未收金额（元）"] == "180000.01"
     assert "SO-002" in commitment["facts"]["summary"]
     count = len(case.notices)
-    assert count == 2
+    (margin,) = proposals(case, "margin", case.finance)["items"]
+    assert margin["object_id"] == "HX-SO-CASH-A"
+    assert count == 3
+    assert {notice.proposal_id for notice in case.notices} == {
+        card["proposal_id"] for card in (cash, commitment, margin)
+    }
     assert_status(case.client.post(f"{API}/harness/scan", headers=case.chair), 202)
     case.drain()
     assert proposals(case, "commitment", case.chair)["items"][0]["proposal_id"] == commitment["proposal_id"]
@@ -355,7 +360,7 @@ def test_high_risk_clock_reminds_and_escalates_once(case: Case):
     prepare_commitment(case)
     case.advance(timedelta(hours=23, minutes=59))
     case.drain()
-    assert [notice.kind for notice in case.notices] == ["created", "created"]
+    assert [notice.kind for notice in case.notices] == ["created", "created", "created"]
     case.advance(timedelta(minutes=1))
     case.drain()
     assert sum(notice.kind == "reminder" for notice in case.notices) == 2

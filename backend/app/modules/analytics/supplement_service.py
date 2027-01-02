@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi import HTTPException, Request, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials
 from minio.error import S3Error
-from sqlalchemy import literal, select
+from sqlalchemy import inspect, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from urllib3.exceptions import HTTPError
@@ -297,7 +297,7 @@ def stage_supplement(
     final, record_key, previous = _authorized_supplement_entry(
         record_id, request, db, context, credentials, write=True,
     )
-    return stage_revision(db, final, record_key, form, files, previous)
+    return stage_revision(db, final, record_key, form, files, previous, record_id=record_id)
 
 
 def _authorized_supplement_entry(
@@ -393,6 +393,8 @@ def stage_revision(
     form: SupplementInput,
     files: Sequence[StoredAttachment],
     previous: SettlementRevision | None,
+    *,
+    record_id: str,
 ) -> SettlementRevision:
     workspace = context.selected_workspace()
     actor = db.get(User, context.user_id) if context.user_id is not None else None
@@ -430,6 +432,8 @@ def stage_revision(
         user_id=actor.id,
         username=actor.username,
     )
+    # 结算键包含来源指纹，不可逆推出合同原单。仅将已核准的原单键交给本事务观察者。
+    inspect(saved).info["source_record_id"] = record_id
     db.add(saved)
     db.flush()
     audit(

@@ -11,6 +11,7 @@ from functools import partial
 from importlib import import_module
 from json import dumps
 from threading import Event
+from time import perf_counter
 from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
@@ -29,7 +30,7 @@ from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, Request
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -57,6 +58,7 @@ from app.modules.mcp_server.schemas import REFUSED_TOOLS, AnalysisInput, SearchI
 from app.modules.ontology.facade import ontology_queries
 from app.modules.system.models import AuditLog, McpToken, as_utc, utc_now
 from app.modules.system.service import effective_model
+from app.spec07_ports import DraftInput, ExplorationPort, ExploreInput, MarginQuery
 
 SSE_PREFIX = "/mcp/enterprise"
 MESSAGE_PATH = "/messages"
@@ -145,10 +147,31 @@ class ToolCallAudit:
     denied: bool = False
     cancelled: Event = field(default_factory=Event)
     prepare_result: ToolResult | None = field(default=None, repr=False)
+    received_at: float = field(default_factory=perf_counter)
+
+    @property
+    def deadline(self) -> float | None:
+        if self.operation == "call.draft_stop":
+            return self.received_at + 1
+        if self.operation in {"call.explore_business", "call.query_margin"}:
+            return self.received_at + 3
+        return None
+
+    def limit_transaction(self, db: Session) -> None:
+        deadline = self.deadline
+        if deadline is None:
+            return
+        remaining = min(2900, int((deadline - perf_counter()) * 1000))
+        if remaining <= 0:
+            raise HTTPException(504, "已超过本次工具调用时限")
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(remaining)})
 
     def require_running(self) -> None:
         if self.cancelled.is_set():
             raise HTTPException(409, "企业工具调用已取消")
+        if self.deadline is not None and perf_counter() >= self.deadline:
+            raise HTTPException(504, "已超过本次工具调用时限")
 
 
 @dataclass(frozen=True)
@@ -266,6 +289,7 @@ class EnterpriseRequest:
         self, db: Session, call: ToolCallAudit
     ) -> tuple[dict[str, Any], datetime, AuditLog]:
         call.require_running()
+        call.limit_transaction(db)
         assert call.prepare_result is not None
         payload = call.prepare_result(db)
         token = self.require_active_token(db)
@@ -469,6 +493,7 @@ class EnterpriseRequest:
         self, tool: str, arguments: dict[str, Any], operation: ToolCallAudit
     ) -> ToolResult:
         async with db_session(self.request) as db:
+            await run_in_threadpool(operation.limit_transaction, db)
             if tool not in tools.TOOL_ACCESS:
                 await run_in_threadpool(self.context, db)
                 raise HTTPException(403, FORBIDDEN)
@@ -478,6 +503,27 @@ class EnterpriseRequest:
                 expected = await run_in_threadpool(self.context, db, permission)
                 return partial(self.operate, name=tool, permission=permission, expected=expected)
             scope = await run_in_threadpool(self.snapshot, db, permission)
+
+        if isinstance(form, (ExploreInput, MarginQuery, DraftInput)):
+            exploration: ExplorationPort = self.request.app.state.exploration
+
+            def recheck(tx: Session) -> PermissionContext:
+                operation.require_running()
+                with self.confirmed_source(tx, permission, scope):
+                    return scope.context
+
+            # 准备阶段自持短会话，模型出站前释放。草稿与最终审计沿用同一交付事务。
+            operation.require_running()
+            complete = await exploration.prepare(scope.context, form, recheck=recheck, deadline=operation.deadline)
+
+            def deliver(tx: Session) -> dict[str, Any]:
+                operation.require_running()
+                result = complete(tx)
+                # 超时或受限结果也不得绕过令牌、发布状态与警告依据校验。
+                recheck(tx)
+                return tools.response_with_warnings(tool, result, scope.warnings)
+
+            return deliver
 
         if isinstance(form, SearchInput):
             service = tools.DocumentSearch(
@@ -523,16 +569,22 @@ TOOL_FAILURE = "暂时无法完成调用，请稍后重试"
 
 
 def tool_denial(error: HTTPException) -> types.ServerResult:
+    if error.status_code == 504:
+        return failure("本次查询或起草已超时，未确认结果，请核对后再试")
     if error.status_code in {401, 403, 404}:
         return failure(protocol_error(error).message)
     return failure("业务依据或配置已变化，请稍后重试")
 
 
-def tool_success(payload: dict[str, Any]) -> types.ServerResult:
+def tool_success(payload: dict[str, Any], *, operation: str = "") -> types.ServerResult:
+    # 毛利结果与起草回执均与 Web 共用，发布门禁的提示随完整文字回执返回。
+    structured = payload
+    if operation in {"call.query_margin", "call.draft_stop"}:
+        structured = {key: value for key, value in payload.items() if key not in {"warnings", "limitations"}}
     return types.ServerResult(
         types.CallToolResult(
             content=[types.TextContent(type="text", text=dumps(payload, ensure_ascii=False))],
-            structuredContent=payload,
+            structuredContent=structured,
         )
     )
 
@@ -642,7 +694,7 @@ async def finish_tool(
                     )
                     if expires_at <= utc_now():
                         raise HTTPException(401, UNAUTHORIZED)
-                    outbound = tool_response(message, tool_success(payload))
+                    outbound = tool_response(message, tool_success(payload, operation=call.operation))
                     call.require_running()
                     await run_in_threadpool(db.commit)
                     call.entry_id = entry.id
@@ -688,6 +740,7 @@ async def run_protocol(
         nonlocal input_eof
         async with reader, incoming, errors:
             async for envelope in reader:
+                received_at = perf_counter()
                 if not isinstance(envelope, SessionMessage):
                     if local_request is not None:
                         await local_request.record("message", False)
@@ -699,6 +752,9 @@ async def run_protocol(
                     assert isinstance(request, Request)
                     action = EnterpriseRequest(request, await bearer(request))
                 message = envelope.message.root
+                tool = ToolCallAudit(message_operation(message), received_at=received_at) if (
+                    isinstance(message, types.JSONRPCRequest) and message.method == "tools/call"
+                ) else None
                 if isinstance(message, types.JSONRPCRequest) and message.id in calls:
                     # 活跃 ID 属于已接纳的调用，重复请求不得更改其身份或审计。
                     await action.record(message_operation(message), False)
@@ -708,6 +764,8 @@ async def run_protocol(
                         await protocol_access(action, "initialize")
                     else:
                         async with db_session(action.request) as db:
+                            if tool is not None:
+                                await run_in_threadpool(tool.limit_transaction, db)
                             await run_in_threadpool(action.context, db)
                 except (HTTPException, McpError) as error:
                     if isinstance(error, HTTPException):
@@ -721,9 +779,8 @@ async def run_protocol(
                     continue
 
                 if isinstance(message, types.JSONRPCRequest) and message.method == "tools/call":
-                    calls[message.id] = PendingTool(
-                        action, ToolCallAudit(message_operation(message))
-                    )
+                    assert tool is not None
+                    calls[message.id] = PendingTool(action, tool)
                 elif (
                     isinstance(message, types.JSONRPCNotification)
                     and message.method == "notifications/cancelled"

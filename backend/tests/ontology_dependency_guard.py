@@ -8,7 +8,7 @@ HOST = "app.modules.ontology"
 CORE = "ontology_core"
 OTC = "otc_domain_pack"
 PUBLIC_SYMBOLS = {
-    f"{HOST}.facade": {"ontology_queries", "read_landed_catalog"},
+    f"{HOST}.facade": {"ontology_queries", "read_landed_catalog", "current_mapping_id"},
     f"{HOST}.access": {"MAPPING_READ", "RULING_READ", "MappingRead", "ensure_current_access"},
     f"{HOST}.locks": {"lock_workspace"},
     f"{HOST}.mapping_sources": {"CatalogView"},
@@ -16,10 +16,15 @@ PUBLIC_SYMBOLS = {
     f"{CORE}.ports": {"MappingView", "EffectiveRuling"},
     f"{CORE}.schema": {"SourceRef"},
     f"{CORE}.metrics": {"MetricSpec", "MetricCandidate"},
+    f"{CORE}.metric_evaluation": {
+        "MetricFormula", "evaluate_metric", "metric_columns", "validate_metric_definition",
+    },
+    f"{CORE}.objects": {"Attribute", "ObjectCode", "ObjectDefinition"},
     f"{CORE}.registry": {"Capability", "CapabilityRegistry", "DomainPack"},
     f"{CORE}.values": {"quantity"},
     f"{OTC}.mapping_schemas": {"Binding", "Draft", "Join", "PathCode"},
-    f"{OTC}.mapping_templates": {"OBJECTS", "CONTRACT_PATHS", "OTC_PACK"},
+    f"{OTC}.mapping_templates": {"OBJECTS", "CONTRACT_PATHS", "OTC_PACK", "OTC_OBJECT_RELATIONS"},
+    f"{OTC}.metric_specs": {"OTC_METRIC_SPECS"},
     f"{OTC}.mapping_allocations": {"classifications"},
     f"{OTC}.mapping_validation": {"validate_mapping"},
     f"{OTC}.commitments": {
@@ -28,6 +33,19 @@ PUBLIC_SYMBOLS = {
 }
 HOST_ENTRY_POINTS = {
     "app.main": {f"{HOST}.assembly.{name}" for name in ("ONTOLOGY_PERMISSIONS", "ONTOLOGY_ROUTERS")},
+    "app.spec07_events": {f"{HOST}.facade.batch_mapping"},
+    "app.modules.exploration.orders": {f"{HOST}.locks.lock_sqlite"},
+    "app.modules.exploration.router": {f"{HOST}.locks.sqlite_contention"},
+    "app.modules.exploration.worker": {f"{HOST}.locks.lock_sqlite"},
+    "app.modules.margin.service": {f"{HOST}.locks.lock_sqlite"},
+    "app.modules.transfer_pack.configuration": {
+        f"{HOST}.transfer.{name}" for name in (
+            "metric_keys", "object_codes", "object_revisions", "stage_templates", "transfer_metrics", "transfer_objects",
+        )
+    },
+    "app.modules.transfer_pack.local_review": {
+        f"{HOST}.transfer.{name}" for name in ("MetricChoice", "ObjectTarget", "approved_metrics", "transfer_objects")
+    },
     "app.modules.sandbox.service": {f"{HOST}.actions.stage_sandbox_ontology"},
     "app.modules.mcp_server.draft_service": {
         f"{HOST}.actions.confirm_mapping_proposal", f"{HOST}.actions.confirm_ruling_proposal",

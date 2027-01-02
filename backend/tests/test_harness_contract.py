@@ -1,12 +1,24 @@
 """通过公开事件端口和共用队列核验事务、恢复及回放行为。"""
 
+import gc
 from datetime import UTC, datetime
 from decimal import Decimal
+from weakref import ref
 
 from sqlalchemy import Table, create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.decision_ports import RiskFacts, RuleResult
+
+
+def test_transaction_listeners_release_closed_application(open_client):
+    with open_client() as client:
+        application = ref(client.app)
+        sessions = ref(client.app.state.session_factory)
+    del client
+    gc.collect()
+    assert application() is None
+    assert sessions() is None
 
 
 def test_source_outbox_and_queue_share_commit(tmp_path):

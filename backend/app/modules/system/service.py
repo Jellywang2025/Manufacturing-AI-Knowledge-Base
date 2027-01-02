@@ -162,6 +162,8 @@ def invalidate_users(db: Session, user_ids: set[int]) -> None:
         db.execute(
             update(User).where(User.id.in_(user_ids)).values(auth_version=User.auth_version + 1)
         )
+        if notify := db.info.get("assignees_changed"):
+            notify(db, user_ids)
 
 
 def lock_session_owner(db: Session, user: User) -> User:
@@ -176,11 +178,16 @@ def lock_session_owner(db: Session, user: User) -> User:
     return current
 
 
-def logout(db: Session, user: User, workspace_id: int | None, session: WebSession) -> None:
+def logout(
+    db: Session, user: User, workspace_id: int | None, session: WebSession, *,
+    revoke_delegations: Callable[[Session, str], None],
+) -> None:
     lock_organization(db, user.workspace_id)
     current = db.get(User, user.id, with_for_update=True, populate_existing=True)
     if current is None or current.auth_version != session.version or not active_user(db, current):
         raise HTTPException(401, "登录凭证无效或已过期", headers={"WWW-Authenticate": "Bearer"})
+    # 独立委托的撤回与本次退出原子提交，不能随过期登录凭据的清理而消失。
+    revoke_delegations(db, session.identifier)
     db.execute(delete(WebSessionRevocation).where(WebSessionRevocation.expires_at <= utc_now()))
     if db.get(WebSessionRevocation, session.identifier) is None:
         db.add(WebSessionRevocation(identifier=session.identifier, expires_at=session.expires_at))

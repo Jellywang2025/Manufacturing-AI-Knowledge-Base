@@ -4,7 +4,7 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
-import { InboxPanel } from '../src/features/harness';
+import { InboxPage, InboxPanel } from '../src/features/harness';
 import { QualityAndGap } from '../src/features/ingestion/quality-and-gap/QualityAndGap';
 import { BrowserSearchProvider } from '../src/lib/use-optional-search';
 import { MetricsPage } from '../src/features/ontology/open/MetricsPage';
@@ -49,6 +49,23 @@ function fakeApi({ metricStatus = 'pending', legacyVersions = [], failDetail = f
 }
 
 afterEach(cleanup);
+
+it('经营助手链接仅打开指定工作空间的原卡，撤权后不显示旧事实', async () => {
+  const path = '/business/inbox?workspace=7&proposal=306';
+  const api = vi.fn(async () => ({
+    workspace_id: 7, proposal_id: 306, version: 1, risk: 'assistant', fact_version: 'v1',
+    status: 'pending', actions: ['approve', 'reject'], options: [], impact: {},
+    facts: { order_no: 'HX-SO-CASH-A', action_label: '暂停发货' },
+  }));
+  const context = { api, workspace: { id: 7 }, allows: () => true } as unknown as PageContext;
+  const view = render(tree(path, <InboxPage context={context} />));
+  expect(await screen.findByText('HX-SO-CASH-A')).toBeVisible();
+  expect(screen.getByRole('button', { name: /^驳\s*回$/ })).toBeVisible();
+  expect(api).toHaveBeenCalledWith('/harness/proposals/306', expect.any(Object));
+  view.rerender(tree(path, <InboxPage context={{ ...context, allows: () => false }} />));
+  expect(screen.getByText('未找到可访问的提案')).toBeVisible();
+  expect(screen.queryByText('HX-SO-CASH-A')).toBeNull();
+});
 
 it('从收件箱直达多指标裁决目标，并随本人确认权限收回隐藏办理', async () => {
   const fake = fakeApi();

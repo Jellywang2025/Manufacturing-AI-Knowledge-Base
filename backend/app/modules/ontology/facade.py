@@ -11,9 +11,10 @@ from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext, current_web_operation_condition
 from app.modules.ontology.access import RULING_CONFIRM, RULING_READ
-from app.modules.ontology.catalog import CatalogAdapter
+from app.modules.ontology.catalog import CatalogAdapter, mapping_view
 from app.modules.ontology.history_projection import HistoryProjection
 from app.modules.ontology.identity import DirectoryAdapter
+from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.ontology.metric_access import metric_definition_scope
 from app.modules.ontology.metric_models import MetricCard, MetricDefinition, MetricVersion
@@ -38,6 +39,16 @@ class WorkspaceQueries(OntologyQueryFacade[CatalogView, Method, HistoryProjectio
         self._scope = scope if isinstance(scope, PermissionContext) else None
         workspace = scope.selected_workspace() if isinstance(scope, PermissionContext) else scope.workspace_id
         super().__init__(workspace, CatalogAdapter(db, self._scope), DirectoryAdapter(db, RULING_READ, RULING_CONFIRM))
+
+    def mapping_at(self, as_of: datetime) -> MappingView | None:
+        """回放沿用当时生效的映射，同一时刻按版本编号取最新。"""
+        row = self._db.scalar(
+            select(MappingVersion).where(
+                MappingVersion.workspace_id == self._workspace_id,
+                MappingVersion.created_at <= as_of,
+            ).order_by(MappingVersion.created_at.desc(), MappingVersion.id.desc()).limit(1)
+        )
+        return mapping_view(row) if row else None
 
     def pending_rulings(self) -> Iterator[PendingRuling]:
         context = self._scope
@@ -71,6 +82,18 @@ def ontology_queries(
 ) -> WorkspaceQueries:
     """将宿主端口组装到请求工作空间或一条已授权映射的历史读取范围。"""
     return WorkspaceQueries(db, scope)
+
+
+def current_mapping_id(workspace: int):
+    """供原单筛选和提交复核内联使用，映射版本随调用方的 SQL 一起求值。"""
+    return select(func.max(MappingVersion.id)).where(
+        MappingVersion.workspace_id == workspace,
+    ).correlate(None).scalar_subquery()
+
+
+def batch_mapping(db: Session, workspace: int) -> MappingView | None:
+    """批次完成事件沿用入库事务和该批次所属工作空间。"""
+    return CatalogAdapter(db).active_mapping(workspace)
 
 
 @contextmanager

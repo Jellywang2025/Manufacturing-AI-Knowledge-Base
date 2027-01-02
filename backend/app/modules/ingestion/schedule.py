@@ -158,7 +158,7 @@ def execute(app: FastAPI, queue: Queue, claim: Claim) -> None:
         start = sources.cursor_for(source, config)
     try:
         grid, advance = sources.read_source(
-            app.state.settings, source, config, start, local_fixture=context.is_fde_admin,
+            app.state.settings, source, config, start, app=app, local_fixture=context.is_fde_admin,
         )
     except ValueError:
         queue.fail(claim, "只读源查询失败，请检查数据源和查询配置", retryable=True)

@@ -80,6 +80,7 @@ TEMPLATE = Template(
                     ("reference_letter_no", "参考函件编号"),
                     ("reference_delivery_date", "函件拟定交期"),
                     ("reference_letter_effective", "参考函件是否生效"),
+                    ("consignee_name", "收货单位名称"),
                 ],
                 "main",
                 True,

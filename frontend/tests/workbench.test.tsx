@@ -13,20 +13,42 @@ function mount(path = '/') {
   return userEvent.setup();
 }
 
-function setupSession(admin: boolean, handle?: (path: string, request?: RequestInit) => Response, roleNames: string[] = []) {
+function setupSession(admin: boolean, handle?: (path: string, request?: RequestInit) => Response, roleNames: string[] = [],
+  workspaces = [{ id: 1, code: 'factory-a', name: '精工制造' }]) {
   const fetch = vi.fn(async (path: string, request?: RequestInit) => {
     if (path === '/api/v1/auth/me') return json({
       workspace_id: admin ? null : 1, user_id: 17, username: admin ? 'fde_admin' : 'operator',
       is_fde_admin: admin, permissions: [], role_ids: roleNames.map((_, index) => index + 1), role_names: roleNames,
       dept_id: null, dept_descendants: [],
     });
-    if (path === '/api/v1/workspaces' && request?.method === 'GET') return json([{ id: 1, code: 'factory-a', name: '精工制造' }]);
+    if (path === '/api/v1/workspaces' && request?.method === 'GET') return json(workspaces);
     if (!handle) throw new Error(`Unexpected request: ${path}`);
     return handle(path, request);
   });
   vi.stubGlobal('fetch', fetch);
   return fetch;
 }
+
+test.each([2, 3])('迁厂深链只读取当前可访问的目标工厂 %i', async (workspace) => {
+  const history: Array<string | null> = [];
+  setupSession(true, (path, options) => {
+    if (path.startsWith('/api/v1/transfer-pack/history')) {
+      history.push(new Headers(options?.headers).get('X-Workspace-Id'));
+    }
+    return json({ items: [], limit: 20, offset: 0, total: 0 });
+  }, [], [{ id: 1, code: 'a', name: '来源工厂' }, { id: 2, code: 'b', name: '目标工厂' }]);
+  sessionStorage.setItem('makb.session', 'admin-session');
+  mount('/system/settings?settings.tab=transfer&workspace=' + workspace);
+  if (workspace === 3) {
+    expect(await screen.findByText(/无法访问链接指定的企业工作空间/)).toBeVisible();
+    expect(screen.queryByText('导入到当前工厂')).not.toBeInTheDocument();
+    expect(history).toEqual([]);
+  } else {
+    expect(await screen.findByText('导入到当前工厂')).toBeVisible();
+    await waitFor(() => expect(history).toContain('2'));
+    expect(new Set(history)).toEqual(new Set(['2']));
+  }
+});
 
 test('首次登录必须改密，改密成功并重新登录后才显示 FDE 工作台', async () => {
   await import('../src/features/system/Organization');

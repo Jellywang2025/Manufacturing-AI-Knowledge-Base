@@ -3,7 +3,7 @@
 import sqlite3
 from argparse import ArgumentParser
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,9 +18,12 @@ FIXTURES = Path(__file__).resolve().parent
 
 def generate(
     output: Path, today: date, *, write_source: bool = False,
+    signoff: Path | None = None,
     sales_id: int | None = None, sales_dept: int | None = None,
     finance_id: int | None = None, finance_dept: int | None = None,
 ) -> None:
+    if signoff is not None and output.resolve() == signoff.resolve():
+        raise ValueError("签收补录表与整本台账需分别保存")
     book = Workbook()
     assert book.active is not None
     book.remove(book.active)
@@ -58,19 +61,28 @@ def generate(
             sheet.append(row)
         sheet.freeze_panes = "A2"
     book.save(output)
+    if signoff is not None:
+        receipt = Workbook()
+        sheet = receipt.active
+        assert sheet is not None
+        sheet.title = "签收补录"
+        sheet.append(["shipment_no", "signed_date"])
+        sheet.append(["HX-SH002", (today - timedelta(days=10)).isoformat()])
+        receipt.save(signoff)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description="生成含既有回归样本及华兴实景数据的 OTC 工作簿")
     parser.add_argument("--output", type=Path, default=FIXTURES / "otc-workbook.xlsx")
     parser.add_argument("--as-of", type=date.fromisoformat, default=business_date())
+    parser.add_argument("--signoff", type=Path, help="同时输出独立的华兴签收补录表")
     parser.add_argument("--write-source", action="store_true")
     for owner in ("sales", "finance"):
         parser.add_argument(f"--{owner}-id", type=int)
         parser.add_argument(f"--{owner}-dept", type=int)
     args = parser.parse_args()
     generate(
-        args.output, args.as_of, write_source=args.write_source,
+        args.output, args.as_of, write_source=args.write_source, signoff=args.signoff,
         sales_id=args.sales_id, sales_dept=args.sales_dept,
         finance_id=args.finance_id, finance_dept=args.finance_dept,
     )

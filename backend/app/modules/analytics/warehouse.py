@@ -39,6 +39,28 @@ class ContractRow:
         return business_event_date(self.values.get("signed_date"))
 
 
+def active_bindings(draft: Draft, object_code: str) -> list[Binding]:
+    return [
+        binding
+        for binding in draft.bindings
+        if binding.object == object_code
+        and binding.kind in {"main", "bridge"}
+        and (binding.declared_path is None or binding.declared_path in draft.enabled_paths)
+    ]
+
+
+def binding_available(warehouse: CatalogView, binding: Binding, required: set[str]) -> bool:
+    table = warehouse.tables.get(binding.source.table_name)
+    if table is None or not required <= binding.fields.keys():
+        return False
+    if not {binding.fields[key] for key in required} <= set(table.columns):
+        return False
+    if binding.source.batch_id is None:
+        return bool(table.batches)
+    batch = table.batches.get(binding.source.batch_id)
+    return batch is not None and binding.source.sheet_name in (None, batch.sheet_name)
+
+
 class AnalyticsWarehouse:
     def __init__(
         self,
@@ -57,13 +79,7 @@ class AnalyticsWarehouse:
         self._projection_sql: dict[tuple[int, str, tuple[str, ...]], str] = {}
 
     def bindings(self, object_code: str) -> list[Binding]:
-        return [
-            binding
-            for binding in self.draft.bindings
-            if binding.object == object_code
-            and binding.kind in {"main", "bridge"}
-            and (binding.declared_path is None or binding.declared_path in self.draft.enabled_paths)
-        ]
+        return active_bindings(self.draft, object_code)
 
     def scan(
         self,
@@ -211,15 +227,7 @@ class AnalyticsWarehouse:
         ]
 
     def usable(self, binding: Binding, required: set[str]) -> bool:
-        table = self.warehouse.tables.get(binding.source.table_name)
-        if table is None or not required <= binding.fields.keys():
-            return False
-        if not {binding.fields[key] for key in required} <= set(table.columns):
-            return False
-        if binding.source.batch_id is None:
-            return bool(table.batches)
-        batch = table.batches.get(binding.source.batch_id)
-        return batch is not None and binding.source.sheet_name in (None, batch.sheet_name)
+        return binding_available(self.warehouse, binding, required)
 
     def related_rows(
         self,

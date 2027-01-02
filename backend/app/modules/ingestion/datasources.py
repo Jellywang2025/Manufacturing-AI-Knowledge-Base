@@ -1,10 +1,11 @@
 """多源配置、并发新鲜度和统一同步写入。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import cast
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, JsonValue, TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +17,7 @@ from app.modules.ingestion import connectors_db as relational
 from app.modules.ingestion.loader_raw import RawGrid, target_table
 from app.modules.ingestion.models import Datasource, IngestionBatch
 from app.modules.ingestion.schemas import BitableOptions, DatasourceInput, DbType, SyncInput
+from app.spec07_ports import ActionsPort, Echo
 
 type Position = bitable.Cursor | relational.IntegerCursor | None
 _POSITION = TypeAdapter(Position)
@@ -181,12 +183,29 @@ def cursor_for(source: Source, config: SyncInput) -> Position:
     return position if isinstance(position, bitable.Cursor) else bitable.Cursor()
 
 
+def _receipts(app: FastAPI, source: Source) -> Callable[[set[str]], list[Echo]] | None:
+    actions: ActionsPort | None = getattr(app.state, "external_actions", None)
+    if actions is None:
+        return None
+    identity = source.workspace_id, source.id, source.version
+    with app.state.session_factory() as db:
+        if not actions.bound(db, *identity):
+            return None
+
+    def load(ids: set[str]) -> list[Echo]:
+        with app.state.session_factory() as db:
+            return actions.echoes(db, *identity, ids)
+
+    return load
+
+
 def read_source(
     settings: Settings,
     source: Source,
     config: SyncInput,
     start: Position,
     *,
+    app: FastAPI,
     local_fixture: bool,
     end: Position = None,
     empty: bool = False,
@@ -202,6 +221,7 @@ def read_source(
             start,
             through=end,
             empty=empty,
+            echoes=_receipts(app, source),
         )
     if config.incremental_column is not None:
         assert config.query is not None and (

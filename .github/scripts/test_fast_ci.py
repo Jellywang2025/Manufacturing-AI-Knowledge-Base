@@ -5,19 +5,36 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from fast_ci import GateError, fingerprint, main, plan, read_nodes, verify
+import yaml
+from fast_ci import (
+    SHARDS,
+    GateError,
+    fingerprint,
+    main,
+    plan,
+    pytest_runtest_logreport,
+    read_nodes,
+    verify,
+)
 
 SECOND = 10**9
 START = 1_790_000_000 * SECOND
 OFFLINE_QA = "tests/test_qa_offline_evidence.py"
+LIVE_MCP = "tests/test_spec07_mcp_protected.py"
 NODES = [
     "tests/test_mcp_enterprise_lifecycle.py::test_scope",
     "tests/test_scan_review_lifecycle.py::test_image",
     "tests/test_analytics_playbook_boundaries.py::test_rollup",
+    "tests/test_knowledge_library_contract.py::test_library",
+    "tests/test_mcp_draft_atomicity.py::test_draft",
+    "tests/test_spec07_margin_behavior.py::test_margin",
     "tests/test_new.py::test_added[甲]",
     "tests/test_new.py::test_added[乙]",
+    f"{LIVE_MCP}::test_compare",
+    f"{LIVE_MCP}::test_stop[sqlite]",
     f"{OFFLINE_QA}::test_answer[one]",
     f"{OFFLINE_QA}::test_answer[two]",
     "tests/other/test_qa_offline_evidence.py::test_unrelated",
@@ -33,7 +50,7 @@ class FastGateTest(unittest.TestCase):
             self.results[f"shard_{index}"] = {
                 **fingerprint(nodes),
                 "start_ns": START + index * 5 * SECOND,
-                "end_ns": START + (150 + index * 10) * SECOND,
+                "end_ns": START + (180 - (SHARDS - 1 - index) * 5) * SECOND,
             }
 
     def test_modules_stay_together_and_new_cases_are_included(self):
@@ -45,28 +62,48 @@ class FastGateTest(unittest.TestCase):
         self.assertEqual(verify(self.plan, self.results, "success", "success"), 180 * SECOND)
 
     def test_cross_shard_delay_breaks_gate_even_when_each_shard_fits(self):
-        self.results["shard_3"]["end_ns"] += 1
+        self.results[f"shard_{SHARDS - 1}"]["end_ns"] += 1
         for report in self.results.values():
             self.assertLess(report["end_ns"] - report["start_ns"], 180 * SECOND)
         with self.assertRaisesRegex(GateError, "exceeds 180"):
             verify(self.plan, self.results, "success", "success")
 
-    def test_offline_qa_is_the_only_module_in_the_fourth_shard(self):
-        self.assertEqual(len(self.plan), 4)
-        shard = self.plan[3]
-        self.assertEqual(shard["modules"], [OFFLINE_QA])
-        expected = [node for node in NODES if node.split("::", 1)[0] == OFFLINE_QA]
-        self.assertEqual(self.results["shard_3"]["sha256"], fingerprint(expected)["sha256"])
-        misplaced = [self.plan[3], *self.plan[1:3], self.plan[0]]
-        with self.assertRaisesRegex(GateError, "isolated"):
-            verify(misplaced, self.results, "success", "success")
+    def test_workflow_runs_and_reports_every_planned_shard(self):
+        workflow = Path(__file__).resolve().parents[1] / "workflows" / "ci.yml"
+        jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+        job = jobs["backend-fast"]
+        self.assertEqual(job["strategy"]["matrix"]["shard"], list(range(SHARDS)))
+        self.assertEqual(job["outputs"], {
+            f"shard_{i}": f"${{{{ steps.fast.outputs.shard_{i} }}}}" for i in range(SHARDS)
+        })
+        self.assertIn("backend-fast", jobs["backend"]["needs"])
+
+    def test_controller_reports_failure_before_the_final_summary(self):
+        report = SimpleNamespace(failed=True, skipped=False, when="call", nodeid=NODES[0])
+        with patch.dict(os.environ, clear=True), patch("builtins.print") as output:
+            pytest_runtest_logreport(report)
+            os.environ["PYTEST_XDIST_WORKER"] = "gw0"
+            pytest_runtest_logreport(report)
+            output.assert_called_once_with(f"\nFAILED [call] {NODES[0]}", flush=True)
+
+    def test_live_mcp_and_offline_qa_are_isolated_in_separate_shards(self):
+        self.assertEqual(len(self.plan), 8)
+        for index, module in ((6, LIVE_MCP), (7, OFFLINE_QA)):
+            self.assertEqual(self.plan[index]["modules"], [module])
+            expected = [node for node in NODES if node.split("::", 1)[0] == module]
+            self.assertEqual(self.results[f"shard_{index}"]["sha256"], fingerprint(expected)["sha256"])
+            misplaced = self.plan.copy()
+            misplaced[0], misplaced[index] = misplaced[index], misplaced[0]
+            with self.assertRaisesRegex(GateError, "isolated"):
+                verify(misplaced, self.results, "success", "success")
 
     def test_plan_rejects_a_missing_isolated_module(self):
-        with self.assertRaisesRegex(GateError, "isolated"):
-            plan([node for node in NODES if node.split("::", 1)[0] != OFFLINE_QA])
+        for module in (LIVE_MCP, OFFLINE_QA):
+            with self.subTest(module=module), self.assertRaisesRegex(GateError, "isolated"):
+                plan([node for node in NODES if node.split("::", 1)[0] != module])
 
-    def test_run_caps_only_the_fourth_shard_and_emits_its_receipt(self):
-        for index in range(4):
+    def test_run_caps_only_isolated_shards_and_emits_their_receipts(self):
+        for index in range(SHARDS):
             shard = self.plan[index]
             with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
                 receipt = Path(directory) / "output"
@@ -85,7 +122,7 @@ class FastGateTest(unittest.TestCase):
                 ):
                     main()
                 runner.assert_called_once()
-                cap = ["--maxprocesses=2"] if index == 3 else []
+                cap = {6: ["--maxprocesses=1"], 7: ["--maxprocesses=2"]}.get(index, [])
                 self.assertEqual(runner.call_args.args[0], [
                     "timeout", "--kill-after=5s", "180s", "uv", "run", "pytest",
                     "-m", "not slow", "-n", "auto", *cap, *shard["modules"], "-p", "fast_ci",
@@ -114,12 +151,12 @@ class FastGateTest(unittest.TestCase):
         for result in ("failure", "cancelled", "skipped", ""):
             with self.subTest(result=result), self.assertRaises(GateError):
                 verify(self.plan, self.results, "success", result)
-        for name in ("shard_0", "shard_3"):
+        for name in self.results:
             with self.subTest(missing=name), self.assertRaisesRegex(GateError, "Missing or unexpected"):
                 reports = {key: value for key, value in self.results.items() if key != name}
                 verify(self.plan, reports, "success", "success")
         with self.assertRaisesRegex(GateError, "Missing or unexpected"):
-            verify(self.plan, {**self.results, "shard_4": {}}, "success", "success")
+            verify(self.plan, {**self.results, f"shard_{SHARDS}": {}}, "success", "success")
 
     def test_duplicate_node_is_rejected(self):
         with self.assertRaises(GateError):

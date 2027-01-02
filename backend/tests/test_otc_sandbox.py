@@ -9,6 +9,7 @@ import pypdfium2 as pdfium
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Client
 from knowledge_qa_support import recognized, upload_original
 from openpyxl import Workbook, load_workbook
 from sqlalchemy import select
@@ -63,6 +64,7 @@ def test_otc_sandbox_dispatches_non_scan_originals_first(
             ).all()
         assert queued == [
             (documents["terms"], False),
+            (documents["penalty"], False),
             (documents["red_seal"], True),
             (documents["price"], True),
         ]
@@ -232,11 +234,11 @@ def test_otc_sandbox_provisions_real_workspace_and_rejects_replacement(
             restricted_progress = f"{private}/recognition"
             for actor in (sales, commerce):
                 assert_status(client.get(restricted_progress, headers=actor), 403, 404)
-            wait_for_template_indexes(client, {documents["terms"], documents["red_seal"], documents["price"]})
+            wait_for_template_indexes(client, set(documents.values()))
 
 
 def assert_sandbox_scans_ready(
-    client: TestClient, auth: dict[str, str], document_ids: tuple[int, int],
+    client: Client | TestClient, auth: dict[str, str], document_ids: tuple[int, int],
 ) -> None:
     pending = set(document_ids)
     deadline = monotonic() + 150
@@ -264,7 +266,7 @@ def assert_sandbox_scans_ready(
 
 
 def assert_signed_delivery_exports(
-    client: TestClient, owner: dict[str, str], report: str, signed: date,
+    client: Client | TestClient, owner: dict[str, str], report: str, signed: date,
 ) -> None:
     def download(kind: str) -> bytes:
         response = client.get(f"{report}/export", headers=owner, params={"format": kind})
@@ -298,7 +300,7 @@ def assert_signed_delivery_exports(
 
 
 def repair_signoff(
-    client: TestClient, sales: dict[str, str], fde: dict[str, str], day: date,
+    client: Client | TestClient, sales: dict[str, str], fde: dict[str, str], day: date,
 ) -> None:
     gaps = f"{API}/ingestion/data-gaps"
     before = client.get(f"{API}/ingestion/quality/checks/latest", headers=fde)
@@ -340,7 +342,7 @@ def repair_signoff(
     assert after_check["alignment_rate"] >= before.json()["alignment_rate"]
 
 
-def activate_ruling(client: TestClient, auth: dict[str, str], card: int, day: date) -> None:
+def activate_ruling(client: Client | TestClient, auth: dict[str, str], card: int, day: date) -> None:
     path = f"{API}/ontology/rulings/{card}"
     response = client.get(path, headers=auth)
     assert_status(response, 200)
@@ -354,7 +356,7 @@ def activate_ruling(client: TestClient, auth: dict[str, str], card: int, day: da
     assert_status(confirmed, 201)
 
 
-def assert_case_export(client: TestClient, auth: dict[str, str], day: date) -> str:
+def assert_case_export(client: Client | TestClient, auth: dict[str, str], day: date) -> str:
     run = client.post(
         f"{API}/analysis/otc/runs", headers=auth,
         json={"scene": "fulfillment", "business_date": day.isoformat()},
@@ -486,7 +488,7 @@ def test_otc_storage_failure_rolls_back_and_can_be_retried_on_another_business_d
         assert ledger.json()[0]["signed_date"] == (january - timedelta(days=62)).isoformat()
 
 
-def observe_answer(client: TestClient, auth: dict[str, str], space_id: int, question: str):
+def observe_answer(client: Client | TestClient, auth: dict[str, str], space_id: int, question: str):
     path = f"{API}/knowledge/spaces/{space_id}/questions"
     answer = client.post(path, headers=auth, json={"question": question})
     for attempt in range(2):
@@ -546,14 +548,14 @@ def test_otc_red_seal_requires_manual_value_and_preserves_corrected_citation(
         assert any(str(row["replacement"]["value"]) == "180000" and row["bbox"] for row in revised)
 
 
-def has_formal_amount(client: TestClient, auth: dict[str, str], document: str, amount: str) -> bool:
+def has_formal_amount(client: Client | TestClient, auth: dict[str, str], document: str, amount: str) -> bool:
     response = client.get(f"{document}/formal-evidence", headers=auth)
     assert_status(response, 200)
     return any(row["field"] == "contract_total" and str(row["value"]) == amount for row in response.json())
 
 
 def correct_scan_amount(
-    client: TestClient, auth: dict[str, str], space_id: int, document_id: int, value: str,
+    client: Client | TestClient, auth: dict[str, str], space_id: int, document_id: int, value: str,
 ) -> None:
     queue = client.get(f"{API}/knowledge/spaces/{space_id}/review-items", headers=auth)
     assert_status(queue, 200)

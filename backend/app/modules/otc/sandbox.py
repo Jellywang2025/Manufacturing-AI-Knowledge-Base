@@ -30,9 +30,8 @@ PAYER = "华兴样例客户乙关联付款公司"
 
 
 def additional_otc_rows(
-    today: date, users: Mapping[str, User],
+    today: date, *, sales: tuple[int | None, int | None], finance: tuple[int | None, int | None],
 ) -> dict[str, tuple[tuple[object, ...], ...]]:
-    sales, finance = users["sales-clerk"], users["finance-clerk"]
     signed = (today - timedelta(days=15)).isoformat()
     due = (today + timedelta(days=75)).isoformat()
     new_contracts = (
@@ -47,13 +46,14 @@ def additional_otc_rows(
     return {
         "hx_contracts": tuple(
             (contract, customer, kind, signed, amount, quantity,
-             "签约后90天", signed, due, amount, owner.id, owner.dept_id)
+             "签约后90天", signed, due, amount, *owner)
             for contract, _, customer, kind, amount, quantity, owner, *_ in new_contracts
         ),
         "hx_opportunities": (("HX-CRM-DELIVERY", "HX-C01", DELIVERY_CONTRACT, "已签约"),),
         "hx_sales_orders": tuple(
             (order, contract, opportunity, customer, "HX-P01", quantity, amount,
-             (today + timedelta(days=days)).isoformat(), owner.id, owner.dept_id, None, None, None)
+             (today + timedelta(days=days)).isoformat(), *owner, None, None, None,
+             "华东重工" if order == FIRST_CLAIM_ORDER else None)
             for contract, order, customer, _, amount, quantity, owner, days, opportunity in new_contracts
         ),
         "hx_invoices": invoices,

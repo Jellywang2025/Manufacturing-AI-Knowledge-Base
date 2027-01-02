@@ -1648,8 +1648,9 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
     yellow_documents: Documents,
 ) -> None:
     assert_status(publish(case, confirm=True), 200, 204)
-    # 先完成 Web 发证，再启动连接同一 SQLite 文件的 SSE 应用。
+    # 主应用完成发证和所有附件的异步索引后，再让 SSE 应用写入授权审计。
     tokens = {scope: issue(case, scope)[1] for scope in ("ALL", "SELF_ONLY")}
+    wait_for_knowledge_fixture(case)
     args = {
         ORDERS: ({}, "rows"),
         RECEIVABLES: ({}, "rows"),
@@ -1667,7 +1668,7 @@ def test_ac05_yellow_warns_on_each_order_receivable_metric_and_document_call(
                     value = yellow_call_data(await session.call_tool(tool, arguments), scope)
                     assert value[result_field]
 
-    with serve_http() as http_origin:
+    with serve_http(sqlite_inline_worker=False) as http_origin:
         asyncio.run(call())
 
 

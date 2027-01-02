@@ -12,7 +12,7 @@ import { canReadRulings } from '../features/ontology/rulings/types';
 import { claimRead, deliveryRead } from '../features/otc/api';
 import { rulesRead } from '../features/rule-assets/api';
 import type { Profile } from '../features/system/types';
-import { businessRoutes, loadInbox } from './business';
+import { businessRoutes, loadExternalActions, loadInbox, loadMargin } from './business';
 import { dataRoutes, governanceRoutes } from './data';
 import { HistoryRoute, loadHistory, withHistory } from './history';
 import { loadIm, loadRuleAssets, officeRoutes } from './office';
@@ -23,6 +23,7 @@ export const paths = {
   playbook: '/analysis/otc', reports: '/analysis/reports', history: '/history',
   commitments: '/analysis/commitments',
   inbox: '/business/inbox', ruleAssets: '/knowledge/rule-assets', im: '/system/im',
+  externalActions: '/business/external-actions', margin: '/business/margin',
   fdeChecklist: '/fde/checklists', fdeArchive: '/fde/archive',
   sources: '/data/sources', dataSources: '/data/sources', dataQuality: '/data/quality', dataMapping: '/data/mapping',
   dataMetrics: '/data/metrics', dataForms: '/data/forms', mcpServices: '/services/mcp', library: '/knowledge/library',
@@ -36,6 +37,7 @@ export type WorkbenchRoute = {
   Page: ComponentType<{ context: PageContext }>;
   preload?: () => Promise<unknown>;
   permissions?: readonly string[];
+  enterpriseOnly?: boolean;
   authorize?: (profile: Profile) => boolean;
   workspaceLink?: boolean;
 };
@@ -43,8 +45,8 @@ export type WorkbenchRoute = {
 type Group = { path: string; name: string; icon: LucideIcon; fde?: boolean; routes: WorkbenchRoute[] };
 
 export const assistantRoute: WorkbenchRoute = {
-  path: paths.knowledgeChat, name: '统一智能对话助手', Page: withHistory(officeRoutes.chat, ['question']),
-  permissions: ['knowledge:read', ...inboxPermissions],
+  path: paths.knowledgeChat, name: '统一智能对话助手', Page: withHistory(officeRoutes.chat, ['question', 'exploration_asset']),
+  permissions: ['knowledge:read', 'exploration:read', ...inboxPermissions],
 };
 
 export const assistantIcon = MessageCircle;
@@ -56,6 +58,13 @@ const groups: Group[] = [
     { path: paths.inbox, name: '待我拍板', preload: loadInbox, Page: withHistory(businessRoutes.inbox,
       ['harness_proposal', 'rule_rule_event', 'rule_guide_event']), permissions: inboxPermissions, workspaceLink: true },
     { path: paths.playbook, name: 'OTC 场景分析', Page: businessRoutes.playbook, permissions: [playbookRead], workspaceLink: true },
+    { path: paths.margin, name: '订单毛利', preload: loadMargin,
+      Page: withHistory(businessRoutes.margin, ['margin_change']), permissions: ['margin:read'],
+      enterpriseOnly: true, workspaceLink: true },
+    { path: paths.externalActions, name: '外部动作', preload: loadExternalActions,
+      Page: withHistory(businessRoutes.externalActions,
+        ['external_run', 'external_run_event', 'external_connector', 'external_control']),
+      permissions: ['external:read'], workspaceLink: true },
     { path: paths.commitments, name: '对外交付承诺与第三方代付认领', Page: withHistory(businessRoutes.commitments,
       ['otc_commitment_reschedule', 'otc_commitment_event', 'otc_bank_claim', 'otc_receipt_event']),
       permissions: [deliveryRead, claimRead], workspaceLink: true },
@@ -94,7 +103,8 @@ const groups: Group[] = [
       authorize: (profile) => profile.is_fde_admin, workspaceLink: true },
     { path: paths.history, name: '变更与追溯总览', preload: loadHistory, Page: HistoryRoute,
       permissions: historyPermissions, authorize: historyAllowed, workspaceLink: true },
-    { path: paths.settings, name: '系统设置', Page: governanceRoutes.settings },
+    { path: paths.settings, name: '系统设置', Page: withHistory(governanceRoutes.settings, ['transfer_record']),
+      workspaceLink: true },
   ] },
   { path: 'fde', name: 'FDE 入企治理', icon: Workflow, fde: true, routes: [
     { path: paths.fdeChecklist, name: '入企里程碑核对表', Page: governanceRoutes.checklist },
@@ -107,6 +117,7 @@ const groups: Group[] = [
 export const registry = [assistantRoute, ...groups.flatMap((group) => group.routes)];
 
 export function menuAllows(entry: WorkbenchRoute, profile: Profile) {
+  if (entry.enterpriseOnly && profile.is_fde_admin) return false;
   return profile.is_fde_admin || entry.permissions?.some((permission) => profile.permissions?.includes(permission)) === true;
 }
 

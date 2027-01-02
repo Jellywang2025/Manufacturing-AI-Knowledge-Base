@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, event, select
 
-from app.modules.harness.models import Followup
+from app.modules.harness.models import Followup, Outbox
 from app.modules.system.models import Role, RolePermission
 from tests import test_06b_im_security_contract as platform
 from tests.test_system_contract import API, assert_status, headers, login
@@ -188,10 +188,20 @@ def test_huaxing_story_six_runs_on_live_rules_and_real_consumers(app: platform.A
     supplement = f"{overview}/receivables/{original['id']}/supplement"
 
     def due(days: int) -> None:
+        def latest_event():
+            with app.sessions() as db:
+                return db.scalar(select(Outbox).where(
+                    Outbox.workspace_id == workspace, Outbox.event_type == "source.changed",
+                ).order_by(Outbox.id.desc()).limit(1))
+
+        before = latest_event()
         assert_status(client.put(supplement, headers=finance, json={
             "due_date": (today + timedelta(days=days)).isoformat(),
             "explanation": "核对验收回执确认账期", "payment_node": "验收后30天",
         }), 204)
+        latest = latest_event()
+        assert latest is not None and (before is None or latest.id > before.id)
+        assert latest.payload == {"risk": "receivable", "keys": [original["id"]]}
 
     due(-15)
     platform.drain(app)

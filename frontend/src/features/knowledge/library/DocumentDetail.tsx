@@ -9,6 +9,7 @@ import { ContractLinkPanel } from '../contracts/ContractLinkPanel';
 import { Calibration, CurrentEvidence, RecognitionStatus } from '../review/Calibration';
 import { OriginalPage } from '../review/OriginalPage';
 import { EditAccessForm } from './AccessForm';
+import { DocumentPurposeForm } from './DocumentPurposeForm';
 import { VersionForm } from './VersionForm';
 import { documentOperation, useDocumentAccessLoss } from './access-loss';
 import {
@@ -61,12 +62,14 @@ function Logs({ api, id, revision, onAccessLost }: { api: Api; id: number; revis
   </section>;
 }
 
-export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenContracts, replace, onChanged, onReview, onReplaced, onDeleted }: {
+export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenContracts, canRegisterPurpose, replace,
+  onChanged, onReview, onReplaced, onDeleted }: {
   api: Api; item: LibraryDocument; transfer: LibraryTransfer; revision: number; backTo: string;
-  canOpenContracts: boolean; replace?: VersionTransfer;
+  canOpenContracts: boolean; canRegisterPurpose: boolean; replace?: VersionTransfer;
   onChanged: (message?: string) => void; onReview: () => void; onReplaced: (id: number) => void; onDeleted: () => void;
 }) {
   const [showPreview, setShowPreview] = useState(false);
+  const [purposeTarget, setPurposeTarget] = useState<{ transfer: LibraryTransfer; api: Api; version: string }>();
   const [showLogs, setShowLogs] = useState(false);
   const [editing, setEditing] = useState(false);
   const [showCalibration, setShowCalibration] = useState(false);
@@ -116,6 +119,8 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
   }
 
   if (accessError) return <Feedback error={accessError} />;
+  const purposeVersion = canRegisterPurpose && item.can_read && item.can_manage && item.status === 'ACTIVE'
+    && !item.excluded_from_formal_qa && item.version?.trim() ? item.version : undefined;
   return <>
     <div className="library-detail-heading">
       <h2>{item.filename}</h2>
@@ -134,6 +139,9 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
       </Button>}
       {item.can_download && <Button onClick={() => void download()} disabled={downloadFeedback.pending}>下载原件</Button>}
       {item.can_manage && item.space_id != null && <Button onClick={() => setEditing(true)}>编辑授权</Button>}
+      {purposeVersion && <Button onClick={() => setPurposeTarget({ api, transfer, version: purposeVersion })}>
+        核验资料用途
+      </Button>}
       {item.can_manage && <Dropdown trigger={['click']} menu={{ items: [
         ...(replace ? [{ key: 'replace', label: '上传新版本', onClick: () => setLifecycle('replace') }] : []),
         { key: 'status', label: '修改有效状态', onClick: () => setLifecycle('status') },
@@ -153,6 +161,12 @@ export function DocumentDetail({ api, item, transfer, revision, backTo, canOpenC
       initialPage={1} transfer={transfer} context={[]} evidence={[]} onAccessLost={accessLost} /></div>}
     {(item.can_read || item.can_manage) && showLogs && <Logs api={api} id={item.id} revision={revision} onAccessLost={accessLost} />}
     {item.can_read && showRecognition && <RecognitionStatus api={api} id={item.id} writable={item.can_manage === true} onAccessLost={accessLost} />}
+    {purposeVersion && purposeTarget?.version === purposeVersion && purposeTarget.api === api && purposeTarget.transfer === transfer &&
+      <DocumentPurposeForm api={api} item={item} transfer={transfer} version={purposeVersion}
+        close={() => setPurposeTarget(undefined)} onAccessLost={accessLost} saved={() => {
+          setPurposeTarget(undefined);
+          onChanged('资料用途已登记。');
+        }} />}
     {item.can_read && showEvidence && <CurrentEvidence api={api} item={item} transfer={transfer} revision={revision} onAccessLost={accessLost} />}
     {item.can_read && showCalibration && <Calibration api={api} item={item} transfer={transfer} revision={revision} onAccessLost={accessLost} />}
     {item.can_read && canOpenContracts && showContracts &&

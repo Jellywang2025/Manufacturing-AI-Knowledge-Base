@@ -2,7 +2,7 @@
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -16,6 +16,7 @@ from app.infra.raw_warehouse import TRACE, RawRecord, RawWorkspace
 from app.modules.ingestion.connectors_db import MAX_ROWS, SourceInputError
 from app.modules.ingestion.loader_raw import RawGrid
 from app.modules.ingestion.schemas import BitableOptions
+from app.spec07_ports import Echo
 
 _HOST = "https://open.feishu.cn"
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_]{1,128}")
@@ -29,6 +30,8 @@ _RESERVED = frozenset((*TRACE, _ID, _MODIFIED))
 class Cursor:
     timestamp: int = 0
     ids: tuple[str, ...] = ()
+    # 双向表在边界毫秒按业务投影去重，保留旧版只含 ids 的单向游标。
+    projections: dict[str, str] | None = None
 
 
 def connection_ids(uri: str) -> tuple[str, str, str]:
@@ -170,6 +173,22 @@ def _column_name(original: str) -> str:
     return f"feishu_col_{readable[:64]}_{code}"
 
 
+def _projection(fields: dict) -> str:
+    payload = dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
+
+
+def _echo(fields: dict, stamp: int, receipt: Echo | None, options: BitableOptions) -> bool:
+    if not receipt or receipt.modified_at != stamp or not receipt.fingerprint:
+        return False
+    marker = options.fingerprint_field
+    if _cell(fields.get(marker)) != receipt.fingerprint:
+        return False
+    business = {name: _cell(value) for name, value in fields.items() if name != marker}
+    expected = {name: _cell(value) for name, value in receipt.fields.items()}
+    return _projection(business) == _projection(expected)
+
+
 def fetch_rows(
     uri: str,
     secret: str,
@@ -178,6 +197,7 @@ def fetch_rows(
     *,
     through: Cursor | None = None,
     empty: bool = False,
+    echoes: Callable[[set[str]], list[Echo]] | None = None,
 ) -> tuple[RawGrid, Cursor]:
     if empty:
         return ([_ID, _MODIFIED], []), cursor
@@ -199,7 +219,9 @@ def fetch_rows(
                 or not isinstance(fields, dict)
             ):
                 raise SourceInputError(_FEISHU_ERROR)
-            if stamp < cursor.timestamp or (stamp == cursor.timestamp and record_id in held_ids):
+            if stamp < cursor.timestamp:
+                continue
+            if echoes is None and stamp == cursor.timestamp and record_id in held_ids:
                 continue
             if through and (
                 stamp > through.timestamp
@@ -214,16 +236,33 @@ def fetch_rows(
     stamp = max((stamp for stamp, _ in records.values()), default=cursor.timestamp)
     at_boundary = held_ids if stamp == cursor.timestamp else set()
     at_boundary.update(record_id for record_id, (ts, _) in records.items() if ts == stamp)
+    # 等所有分页成功、HTTP 连接关闭后再查本地回执。缺失或冲突的凭据绝不能吞掉人改。
+    receipts = {item.record_id: item for item in echoes(set(records))} if echoes and records else {}
+    prior_values = cursor.projections or {}
+    projections = dict(prior_values) if stamp == cursor.timestamp else {}
     columns: dict[str, None] = dict.fromkeys((_ID, _MODIFIED))
     data = []
     for record_id, (ts, fields) in records.items():
-        if _cell(fields.get(options.fingerprint_field)) == options.source_fingerprint:
+        if echoes is not None:
+            value = _projection(fields)
+            if ts == stamp:
+                projections[record_id] = value
+            if ts == cursor.timestamp and prior_values.get(record_id) == value:
+                continue
+            if (
+                through and ts == through.timestamp and through.projections is not None
+                and through.projections.get(record_id) != value
+            ):
+                raise SourceInputError("原批次边界记录已修改，请重新同步")
+            if _echo(fields, ts, receipts.get(record_id), options):
+                continue
+        elif _cell(fields.get(options.fingerprint_field)) == options.source_fingerprint:
             continue
         mapped = {_column_name(name): value for name, value in fields.items()}
         columns.update(dict.fromkeys(mapped))
         data.append({_ID: record_id, _MODIFIED: ts, **mapped})
     grid = list(columns), [tuple(_cell(row.get(name)) for name in columns) for row in data]
-    return grid, Cursor(stamp, tuple(sorted(at_boundary)))
+    return grid, Cursor(stamp, tuple(sorted(at_boundary)), projections if echoes else None)
 
 
 def land(

@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import literal, select
+from sqlalchemy import CTE, literal, select
 from sqlalchemy.orm import Session
 
 from app.core.policy import PermissionContext
@@ -11,11 +11,19 @@ from app.modules.rule_assets.access import (
     can_review,
     draft_scope,
     exception_scope,
+    exploration_guide_titles,
+    join_exploration_guide_titles,
+    shared_title,
 )
 from app.modules.rule_assets.exceptions import business_day, exception_status
 from app.modules.rule_assets.models import Asset, AssetEvent, AssetVersion, OrderException
 from app.modules.rule_assets.paths import PREFIX
-from app.modules.rule_assets.queries import event_visibility, published_version
+from app.modules.rule_assets.queries import (
+    event_visibility,
+    history_summary,
+    history_title,
+    published_version,
+)
 from app.modules.rule_assets.schemas import Kind
 from app.modules.system.models import utc_now
 
@@ -32,8 +40,9 @@ HISTORY_DETAILS = {
 def add_history(db: Session, context: PermissionContext, include: Callable[..., bool], add: Callable[..., Any]) -> None:
     if not include("business", READ):
         return
-    add_asset_history(context, add, "rule")
-    add_asset_history(context, add, "guide")
+    titles = exploration_guide_titles(context.selected_workspace())
+    add_asset_history(context, add, "rule", titles)
+    add_asset_history(context, add, "guide", titles)
     query = select(OrderException).where(*exception_scope(context))
     add(
         "business", "rule_exception", query,
@@ -48,7 +57,7 @@ def add_history(db: Session, context: PermissionContext, include: Callable[..., 
     )
 
 
-def add_asset_history(context: PermissionContext, add: Callable[..., Any], kind: Kind) -> None:
+def add_asset_history(context: PermissionContext, add: Callable[..., Any], kind: Kind, titles: CTE) -> None:
     versions = (
         select(AssetVersion).join(Asset, Asset.id == AssetVersion.asset_id)
         .where(
@@ -57,15 +66,17 @@ def add_asset_history(context: PermissionContext, add: Callable[..., Any], kind:
         )
     )
     add(
-        "business", f"rule_{kind}_version", versions, AssetVersion.id, AssetVersion.created_at,
-        AssetVersion.title, literal("recorded"), actor=AssetVersion.actor_id, parent=AssetVersion.asset_id,
-        permission=READ, extra_text=(AssetVersion.summary,),
+        "business", f"rule_{kind}_version", join_exploration_guide_titles(versions, titles),
+        AssetVersion.id, AssetVersion.created_at, history_title(shared_title(AssetVersion.title, titles)),
+        literal("recorded"), actor=AssetVersion.actor_id, parent=AssetVersion.asset_id,
+        permission=READ, extra_text=(history_summary(),),
     )
     events = (
         select(AssetEvent).join(Asset, Asset.id == AssetEvent.asset_id)
         .where(*asset_scope(context), AssetEvent.kind == kind, event_visibility(context))
     )
     add(
-        "business", f"rule_{kind}_event", events, AssetEvent.id, AssetEvent.created_at, AssetEvent.title,
+        "business", f"rule_{kind}_event", join_exploration_guide_titles(events, titles),
+        AssetEvent.id, AssetEvent.created_at, history_title(shared_title(AssetEvent.title, titles)),
         AssetEvent.status, actor=AssetEvent.actor_id, parent=AssetEvent.asset_id, permission=READ,
     )

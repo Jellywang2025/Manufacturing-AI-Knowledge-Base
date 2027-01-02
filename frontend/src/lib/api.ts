@@ -22,9 +22,10 @@ export function createApi(token?: string, workspaceId?: number | null, expired?:
     const headers = new Headers({ Accept: blob?.mediaType ?? 'application/json' });
     if (token) headers.set('Authorization', `Bearer ${token}`);
     if (workspaceId != null) headers.set('X-Workspace-Id', String(workspaceId));
-    if (body) headers.set('Content-Type', 'application/json');
+    const multipart = body instanceof FormData;
+    if (body && !multipart) headers.set('Content-Type', 'application/json');
     const response = await fetch(`/api/v1${path}`, {
-      headers, method, signal, body: body ? JSON.stringify(body) : undefined,
+      headers, method, signal, body: multipart ? body : body ? JSON.stringify(body) : undefined,
       cache: token ? 'no-store' : undefined, ...(blob ? { redirect: 'error' } : {}),
     });
     signal?.throwIfAborted();

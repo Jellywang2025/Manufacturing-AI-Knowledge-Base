@@ -51,7 +51,8 @@ def test_upgrade_keeps_unknown_priority_and_empty_rollback(migration_engine: Eng
             VALUES (1, 1, 'contract', 'HT-0601', 1, '1', 'SO-0601', '华兴', '华兴', 1, '2', 2,
                     '合同客户', 'active', :time, '2026-12-29')
         """), {"time": TIME})
-        migrate(db, "head")
+        # 这里验证 06b 的升级与空回退，后续版本从该节点到 head 的路径由 07 迁移测试覆盖。
+        migrate(db, IDENTITY)
         assert revisions(db) == {IDENTITY}
         assert db.execute(sa.text("SELECT sales_order_no, priority FROM otc_commitment")).one() == ("SO-0601", None)
         assert {"rule_asset", "harness_outbox", "im_employee"} <= set(sa.inspect(db).get_table_names())

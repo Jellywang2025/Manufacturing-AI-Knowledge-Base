@@ -64,12 +64,19 @@ def case_originals(today: date) -> tuple[Original, ...]:
 客户签收对账专线：仓库与销售分别核对已发 1000 件和客户实收 850 件。
 合产工单 MO-088 完工 100 件，分别明确分配 60 件和 30 件。
 """
+    penalty = """# HT-2026-018 违约金条款
+
+合同编号：HT-2026-018
+第八条约定，因供方原因逾期交货，每逾期一日按未交付部分货款的万分之五计付违约金。
+累计违约金不超过未交付部分货款的百分之五。双方书面确认的延期按新交期计算。
+"""
     return (
         Original("red_seal", "HX-HT001 红章扫描合同.pdf", uuid4().hex, "application/pdf", formal_scan, scan=True),
         Original("price", "HX-HT002 机密底价协议.pdf", uuid4().hex, "application/pdf", confidential,
                  restricted=True, scan=True),
         Original("terms", "HX-HT001 交付对账规则.md", uuid4().hex, "text/markdown",
                  public_terms.encode("utf-8")),
+        Original("penalty", "HT-2026-018 违约金条款.md", uuid4().hex, "text/markdown", penalty.encode("utf-8")),
     )
 
 

@@ -116,7 +116,7 @@ def stage_delivery(db: Session, decisions: Decisions, event: Outbox, now: dateti
         ):
             target = ("transferred", row.assignee_id)
         elif event.event_type in ("proposal.approved", "proposal.exception"):
-            if event.event_type == "proposal.approved":
+            if event.event_type == "proposal.approved" and row.risk in ("receivable", "commitment"):
                 followups.create(db, row, event, now)
             target = ("decided", int(cast(int, event.payload["recipient_id"])))
     if row is None or target is None:

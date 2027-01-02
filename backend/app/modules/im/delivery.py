@@ -68,6 +68,9 @@ def decisions(app: FastAPI) -> DecisionsPort:
 
 
 def source_reference(db: Session, card: ProposalCard) -> str:
+    if card.risk in ("external", "assistant", "margin"):
+        number = card.object_id if card.risk == "margin" else card.facts.get("order_no")
+        return f"销售订单 {number}"[:160]
     if card.risk == "commitment":
         source = db.scalar(
             select(Commitment.sales_order_no).where(
@@ -305,9 +308,11 @@ class Delivery:
                 else None
             )
             base = origin(credentials.redirect)
-            title = "交期承诺待拍板" if card.risk == "commitment" else "回款风险待拍板"
-            if not actions:
-                title = "交期承诺升级提醒" if card.risk == "commitment" else "回款风险升级提醒"
+            subject = {
+                "commitment": "交期承诺", "receivable": "回款风险", "external": "外部动作",
+                "margin": "低毛利订单", "assistant": "经营助手提案",
+            }[card.risk]
+            title = subject + ("待拍板" if actions else "升级提醒")
             summary = card.facts.get("summary")
             recommendation = card.options[0].get("label") if card.options else None
             view = CardView(

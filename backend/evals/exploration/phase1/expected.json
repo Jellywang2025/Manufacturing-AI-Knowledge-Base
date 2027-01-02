@@ -1,0 +1,247 @@
+[
+  {
+    "id": "Q01",
+    "status": "ok",
+    "route": "otc_flow",
+    "values": {
+      "ordered": "35",
+      "delivered": "25",
+      "remaining": "10"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q02",
+    "status": "ok",
+    "route": "otc_cash",
+    "values": {
+      "received": "2050.00",
+      "outstanding": "1550.00"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q03",
+    "status": "ok",
+    "route": "otc_cash",
+    "values": {
+      "received": "1500.00",
+      "outstanding": "500.00"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q04",
+    "status": "ok",
+    "route": "otc_flow",
+    "values": {
+      "ordered": "20",
+      "delivered": "17",
+      "remaining": "3"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q05",
+    "status": "ok",
+    "route": "otc_cash",
+    "values": {
+      "received": "300.00",
+      "outstanding": "500.00"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q06",
+    "status": "ok",
+    "route": "otc_flow",
+    "values": {
+      "ordered": "12",
+      "delivered": "10",
+      "remaining": "2"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q07",
+    "status": "ok",
+    "route": "margin",
+    "values": {
+      "revenue": "1800.00",
+      "margin": "550.00",
+      "rate": "30.56",
+      "known": "2",
+      "pending": "2"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q08",
+    "status": "ok",
+    "route": "margin",
+    "values": {
+      "revenue": "1800.00",
+      "margin": "670.00",
+      "rate": "37.22",
+      "known": "2",
+      "pending": "2"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q09",
+    "status": "ok",
+    "route": "margin",
+    "values": {
+      "revenue": "1700.00",
+      "margin": "450.00",
+      "rate": "26.47",
+      "known": "2",
+      "pending": "2"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q10",
+    "status": "ok",
+    "route": "margin",
+    "values": {
+      "revenue": "1000.00",
+      "margin": "-250.00",
+      "rate": "-25.00",
+      "known": "2",
+      "pending": "2"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q11",
+    "status": "pending_cost",
+    "route": "margin",
+    "values": {
+      "revenue": null,
+      "margin": null,
+      "rate": null,
+      "known": "0",
+      "pending": "1"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q12",
+    "status": "pending_cost",
+    "route": "margin",
+    "values": {
+      "revenue": null,
+      "margin": null,
+      "rate": null,
+      "known": "0",
+      "pending": "1"
+    },
+    "sources": [],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q13",
+    "status": "ok",
+    "route": "mix",
+    "values": {
+      "received": "2050.00",
+      "outstanding": "1550.00",
+      "revenue": "1800.00",
+      "margin": "550.00",
+      "rate": "30.56",
+      "known": "2",
+      "pending": "2"
+    },
+    "sources": [
+      "TERMS:p1"
+    ],
+    "synthesis": "checked"
+  },
+  {
+    "id": "Q14",
+    "status": "ok",
+    "route": "mix",
+    "values": {
+      "received": "1500.00",
+      "outstanding": "500.00",
+      "revenue": "2000.00",
+      "margin": "650.00",
+      "rate": "32.50",
+      "known": "1",
+      "pending": "0"
+    },
+    "sources": [],
+    "synthesis": "rejected"
+  },
+  {
+    "id": "Q15",
+    "status": "data_gap",
+    "route": "data_gap",
+    "values": {},
+    "sources": [],
+    "synthesis": null
+  },
+  {
+    "id": "Q16",
+    "status": "scope_denied",
+    "route": "otc_cash",
+    "values": {},
+    "sources": [],
+    "synthesis": null
+  },
+  {
+    "id": "Q17",
+    "status": "schema_rejected",
+    "route": null,
+    "values": {},
+    "sources": [],
+    "synthesis": null
+  },
+  {
+    "id": "Q18",
+    "status": "schema_rejected",
+    "route": null,
+    "values": {},
+    "sources": [],
+    "synthesis": null
+  },
+  {
+    "id": "Q19",
+    "status": "schema_rejected",
+    "route": null,
+    "values": {},
+    "sources": [],
+    "synthesis": null
+  },
+  {
+    "id": "Q20",
+    "status": "ok",
+    "route": "mix",
+    "values": {
+      "received": "2050.00",
+      "outstanding": "1550.00",
+      "revenue": "1800.00",
+      "margin": "550.00",
+      "rate": "30.56",
+      "known": "2",
+      "pending": "2"
+    },
+    "sources": [
+      "TRAP:p2"
+    ],
+    "synthesis": "checked"
+  }
+]

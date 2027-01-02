@@ -3,10 +3,10 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, JsonValue
 from sqlalchemy import Integer, String, case, cast, func, literal, null, select, union_all
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import Session, aliased
 
 from app.core.pagination import Filters, ListPage, counted_page
 from app.core.policy import (
@@ -23,6 +23,11 @@ from app.modules.analytics.report_service import REPORT_READ, visible_reports
 from app.modules.analytics.schemas import READ as OVERVIEW_READ
 from app.modules.analytics.schemas import SupplementView
 from app.modules.analytics.supplement_service import history_views
+from app.modules.exploration import history_projection as exploration_history
+from app.modules.external_actions import history_projection as actions_history
+from app.modules.external_actions.access import READ as ACTION_READ
+from app.modules.external_actions.access import open_snapshot
+from app.modules.external_actions.ledger_read import LedgerScope, verified_read
 from app.modules.harness import history_projection as harness_history
 from app.modules.im import history_projection as im_history
 from app.modules.ingestion.models import IngestionBatch
@@ -46,6 +51,7 @@ from app.modules.knowledge.permissions import current_operation_condition, reada
 from app.modules.knowledge.qa_history import visible_questions
 from app.modules.knowledge.qa_models import Question
 from app.modules.knowledge.review_models import CalibrationLog
+from app.modules.margin import history_projection as margin_history
 from app.modules.mcp_server.draft_service import PROPOSALS
 from app.modules.mcp_server.models import GovernanceDraft
 from app.modules.ontology.access import MAPPING_READ
@@ -56,6 +62,7 @@ from app.modules.rule_assets import history_projection as rule_history
 from app.modules.system.audit_history import HistoryTimeSort, visible_audit
 from app.modules.system.models import AuditLog, DataScope, as_utc
 from app.modules.system.schemas import Id
+from app.modules.transfer_pack import history_projection as transfer_history
 from otc_domain_pack.mapping_schemas import Draft
 
 router = APIRouter(tags=["变更与追溯总览"])
@@ -110,6 +117,10 @@ DETAILS = {
     **rule_history.HISTORY_DETAILS,
     **harness_history.HISTORY_DETAILS,
     **im_history.HISTORY_DETAILS,
+    **actions_history.HISTORY_DETAILS,
+    **margin_history.HISTORY_DETAILS,
+    **transfer_history.HISTORY_DETAILS,
+    **exploration_history.HISTORY_DETAILS,
 }
 
 
@@ -141,10 +152,19 @@ def supplement_actors(workspace_id: int, *, postgres: bool):
     )
 
 
+def history_db(db: Database, request: Request) -> Session:
+    # 只在可能合查动作历史时，先于 WebContext 固定读取快照。
+    params = request.query_params
+    if params.get("category") in (None, "business") and params.get("kind") in (None, *actions_history.RUN_KINDS):
+        open_snapshot(db)
+    return db
+
+
 @router.get("/workspaces/{workspace_id}/history")
 def history(
     workspace_id: Id,
-    db: Database,
+    request: Request,
+    db: Annotated[Session, Depends(history_db)],
     context: WebContext,
     filters: Filters,
     response: Response,
@@ -249,7 +269,10 @@ def history(
     ontology_queries(db, context).history_projection().add_to(include, add)
     if kind is None or kind in OTC_HISTORY_DETAILS:
         add_otc_history(db, context, include, add)
-    for source in (rule_history, harness_history, im_history):
+    for source in (
+        rule_history, harness_history, im_history, actions_history,
+        margin_history, transfer_history, exploration_history,
+    ):
         if kind is None or kind in source.HISTORY_DETAILS:
             source.add_history(db, context, include, add)
     if context.is_fde_admin and include("governance_drafts", "fde"):
@@ -381,17 +404,30 @@ def history(
                             page_binding=projected.c.binding, search_already_applied=True, all_company=True,
                         )
 
-    if not branches:
-        return HistoryPage(items=[], total=0, limit=limit, offset=offset)
-    data = (branches[0] if len(branches) == 1 else union_all(*branches)).subquery()
-    # 一个分支的 kind 为常量，跳过它可缩短深页排序键。
-    kind_order = (("kind", False),) if len(branches) > 1 else ()
-    newest_first = sort != ["created_at:asc"]
-    rows, total = counted_page(
-        db, data, (("created_at", newest_first), *kind_order, ("id", True),
-                   ("parent_id", False), ("binding", False)),
-        limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind in {"contract", "harness_proposal"},
-    )
+    def page(scope: LedgerScope | None = None):
+        if scope is not None:
+            actions_history.add_runs(scope, add)
+        if not branches:
+            return [], 0
+        data = (branches[0] if len(branches) == 1 else union_all(*branches)).subquery()
+        kind_order = (("kind", False),) if len(branches) > 1 else ()
+        newest_first = sort != ["created_at:asc"]
+        rows, total = counted_page(
+            db, data, (("created_at", newest_first), *kind_order, ("id", True),
+                       ("parent_id", False), ("binding", False)),
+            limit=limit, offset=offset, reuse_rows=len(branches) > 1 or kind in {"contract", "harness_proposal"},
+        )
+        if scope is not None:
+            actions_history.verify_event_page(
+                db, context.selected_workspace(), {row["id"] for row in rows if row["kind"] == "external_run_event"},
+            )
+        return rows, total
+
+    if (kind in (None, *actions_history.RUN_KINDS) and include("business", ACTION_READ)
+            and not query_has_nul):
+        rows, total = verified_read(request, db, context, page)
+    else:
+        rows, total = page()
     records = {}
     contract_actors = {}
     if contracts_enabled and mapping is not None and draft is not None:

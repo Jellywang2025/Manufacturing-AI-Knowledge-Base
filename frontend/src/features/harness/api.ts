@@ -1,4 +1,4 @@
-export type Risk = 'receivable' | 'commitment';
+export type Risk = 'receivable' | 'commitment' | 'external' | 'margin' | 'assistant';
 export type Action = 'approve' | 'reject' | 'exception' | 'transfer' | 'snooze';
 export type Activation = 'activate' | 'decline' | 'return';
 
@@ -44,7 +44,9 @@ export const decisionPath = (id: number, channel: 'web' | 'assistant') =>
   `/harness${channel === 'assistant' ? '/assistant' : ''}/proposals/${id}/decisions`;
 export const inboxPermissions = ['harness:read', 'rules:activate', 'ontology:ruling:confirm',
   'ingestion:gap:read', 'knowledge:manage', 'analytics:overview:read', 'otc:commitment:read'];
-export const riskLabels: Record<Risk, string> = { receivable: '应收回款', commitment: '交付承诺' };
+export const riskLabels: Record<Risk, string> = {
+  receivable: '应收回款', commitment: '交付承诺', external: '外部动作', margin: '低毛利订单', assistant: '经营助手提案',
+};
 export const statusLabels: Record<string, string> = {
   pending: '待拍板', snoozed: '已暂缓', approved: '已批准', rejected: '已驳回',
   excepted: '本单特批', resolved: '风险已解除', completed: '跟进已完成',

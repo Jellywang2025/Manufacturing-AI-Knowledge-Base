@@ -101,7 +101,8 @@ def verify_gateway(directory: Path) -> None:
                     "vectors": [[1.0, *([0.0] * 511)] for _ in payload["texts"]],
                 })
             elif self.path == "/vision/chat/completions":
-                self.reply(200, {"choices": [{"message": {"content": "合成视觉提示"}}]})
+                self.reply(200, {"choices": [{"message": {"content": "合成视觉提示"}}],
+                                 "usage": {"total_tokens": 17, "prompt_tokens": False}})
             elif self.path == "/reject/chat/completions":
                 self.reply(401, {"error": {"message": "合成拒绝", "type": "invalid_request_error"}})
             elif self.path == "/v1/embeddings":
@@ -181,6 +182,8 @@ def verify_gateway(directory: Path) -> None:
                     {"text": "合成视觉提示"}
                 ]
                 assert checks == ["fresh", "fresh"]
+                with pytest.raises(ValueError, match="暂不可用"):
+                    offline.local_visual_hints(b"synthetic", config.model_copy(update={"base_url": origin + "/reject"}))
                 assert offline.test_connection(config)
                 with pytest.raises(ModelUnavailable):
                     offline.answer(config, "合成问题", "")
@@ -191,10 +194,17 @@ def verify_gateway(directory: Path) -> None:
                         without_local.embeddings(config, ["合成直调"])
                 finally:
                     without_local.close_observations()
-                assert paths == ["/internal/embed", "/internal/embed", "/vision/chat/completions"]
+                assert paths == ["/internal/embed", "/internal/embed", "/vision/chat/completions",
+                                 "/reject/chat/completions"]
                 with factory() as db:
-                    errors = db.scalars(select(ModelInvocation.error_code).order_by(ModelInvocation.id)).all()
-                    assert errors == [None, "EMBEDDING_UNAVAILABLE", "MODEL_UNAVAILABLE"]
+                    rows = db.scalars(select(ModelInvocation).order_by(ModelInvocation.id)).all()
+                    assert [row.error_code for row in rows] == [
+                        None, "EMBEDDING_UNAVAILABLE", None, "MODEL_STREAM_INTERRUPTED", "MODEL_UNAVAILABLE",
+                    ]
+                    assert [(row.kind, row.usage) for row in rows[2:4]] == [
+                        ("vision", {"total_tokens": 17}), ("vision", None),
+                    ]
+                    assert all(row.latency_ms >= 0 for row in rows)
                 offline_loaded.append(loaded())
                 snapshot("offline-business-complete")
 

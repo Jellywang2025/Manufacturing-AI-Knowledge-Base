@@ -239,7 +239,8 @@ export function Library({ api, profile, workspace, token, logout, signal }: {
           </div>}
           {!detail.error && <ResourceState state={detail}>{(item) =>
             <DocumentDetail key={`${workspace.id}:${item.id}`} api={api} item={item} transfer={transfer} revision={revision} backTo={`${libraryPath}${spaceQuery}`}
-              canOpenContracts={canReadMapping(profile)} replace={canUpload ? replace : undefined}
+              canOpenContracts={canReadMapping(profile)} canRegisterPurpose={!profile.is_fde_admin && canRead && canManage}
+              replace={canUpload ? replace : undefined}
               onChanged={refresh} onReplaced={(id) => { finishDocumentChange(`${libraryPath}/${id}`, 'replaced'); }}
               onDeleted={() => {
                 if (signal?.aborted) return;

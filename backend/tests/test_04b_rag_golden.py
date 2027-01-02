@@ -968,6 +968,7 @@ def test_rag_golden_eval(
     cases = json.loads((ROOT / "questions.json").read_text(encoding="utf-8"))
     counts: Counter[str] = Counter()
     failures = []
+    outcomes = []
     document_ids = {}
     with qa_database() as database, replay_model() as stage:
         monkeypatch.setenv("DATABASE_URL", database)
@@ -1084,6 +1085,11 @@ def test_rag_golden_eval(
                         counts["refused"] += 1
                     else:
                         errors.append("无依据时未拒答或产生引用")
+                outcomes.append({
+                    "case": number, "role": case["role"], "kind": case["kind"],
+                    "expected_source": expected, "cited": sorted(cited),
+                    "status": "fail" if errors else "pass", "errors": errors,
+                })
                 if errors:
                     failures.append(
                         {
@@ -1098,6 +1104,7 @@ def test_rag_golden_eval(
                         }
                     )
     outcome = {"model": VERSION, "total": len(cases), "counts": dict(counts), "failures": failures}
+    outcome["cases"] = outcomes
     (tmp_path / "rag-golden-result.json").write_text(
         json.dumps(outcome, ensure_ascii=False, indent=2), encoding="utf-8"
     )

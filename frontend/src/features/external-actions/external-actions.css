@@ -1,0 +1,41 @@
+.external-actions-control-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+
+.external-actions-templates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 12px;
+}
+
+.external-actions-stack {
+  width: 100%;
+}
+
+.external-actions-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.external-actions-chain {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 420px;
+}
+
+.external-actions-chain .ant-tag {
+  margin-inline-end: 0;
+}
+
+@media (max-width: 600px) {
+  .external-actions-fields {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+}

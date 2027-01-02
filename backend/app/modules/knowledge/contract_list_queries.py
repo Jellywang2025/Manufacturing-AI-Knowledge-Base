@@ -24,8 +24,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.expression import Grouping
-from sqlalchemy.sql.selectable import Subquery
+from sqlalchemy.sql.selectable import Select, Subquery
 
 from app.core.policy import PermissionContext
 from app.infra.raw_warehouse import _ESCAPE, FINGERPRINT, ROW_NUMBER, RawWorkspace, _decode, _encode
@@ -136,13 +135,17 @@ def signed_day(expression: Any, *, postgres: bool, business: bool = False):
         return parser(expression)
 
     value = trim(expression, postgres)
-    date_parts = Grouping(cast(func.regexp_match(
-        value, r"^([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})(.*)$",
-    ), ARRAY(Text)))
+    # 逐层只解析一次。关联标量子查询保留外层原单身份，避免日期与时区表达式在每次引用时成倍展开。
+    raw = select(value.label("v")).correlate_except(None).offset(0).subquery()
+    calendar_match = cast(func.regexp_match(
+        raw.c.v, r"^([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})(.*)$",
+    ), ARRAY(Text))
+    week_match = cast(func.regexp_match(
+        raw.c.v, r"^([0-9]{4})(-?)W(0[1-9]|[1-4][0-9]|5[0-3])(?:\2([1-7])(?![0-9]))?(.*)$",
+    ), ARRAY(Text))
+    parsed = select(calendar_match.label("iso"), week_match.label("week")).offset(0).subquery()
+    date_parts, week_parts = parsed.c.iso, parsed.c.week
     calendar = func.regexp_replace(date_parts[1], r"^([0-9]{4})([0-9]{2})([0-9]{2})$", r"\1-\2-\3")
-    week_parts = Grouping(cast(func.regexp_match(
-        value, r"^([0-9]{4})(-?)W(0[1-9]|[1-4][0-9]|5[0-3])(?:\2([1-7])(?![0-9]))?(.*)$",
-    ), ARRAY(Text)))
     week_text = func.concat(week_parts[1], "-", week_parts[3], "-", func.coalesce(week_parts[4], "1"))
     week_date = case(
         (week_parts[1] != "0000", func.to_date(week_text, "IYYY-IW-ID")),
@@ -156,10 +159,13 @@ def signed_day(expression: Any, *, postgres: bool, business: bool = False):
     )
     tail = func.coalesce(date_parts[2], week_parts[5])
     clock = r"[0-9]{2}(?::[0-9]{2}(?::[0-9]{2})?|[0-9]{2}(?:[0-9]{2})?)?"
-    parts = Grouping(cast(func.regexp_match(
+    clock_parts = cast(func.regexp_match(
         func.substr(tail, 2),
         rf"^({clock})(?:[.,]([0-9]+))?(?:Z|([+-])({clock})(?:[.,]([0-9]+))?)?$",
-    ), ARRAY(Text)))
+    ), ARRAY(Text))
+    fields = select(day.label("day"), tail.label("tail"), clock_parts.label("clock")).offset(0).subquery()
+    parts: Any = fields.c.clock
+    tail, day = fields.c.tail, fields.c.day
     hour, minute, second = iso_time_parts(parts[1])
     zone_hour, zone_minute, zone_second = iso_time_parts(parts[4])
     zone_whole = zone_hour * 3600 + zone_minute * 60 + zone_second
@@ -181,7 +187,10 @@ def signed_day(expression: Any, *, postgres: bool, business: bool = False):
         )
     else:
         business_day = day
-    return case((tail == "", day), (valid_time, business_day))
+    fallback = select(case((tail == "", day), (valid_time, business_day))).scalar_subquery()
+    # 大量台账是无时间的 ISO 日期。仅在格式和实际公历日期均有效时直接转换。
+    calendar_only = value.regexp_match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    return case((calendar_only & func.pg_input_is_valid(value, "date"), cast(value, Date)), else_=fallback)
 
 
 @cache
@@ -232,6 +241,7 @@ def contract_rows(
     batch_id: int | None = None, customer_name: str | None = None,
     signed_from: date | None = None, signed_to: date | None = None,
     settlement_scope: PermissionContext | None = None, settlement_day: date | None = None,
+    matching_numbers: Select[Any] | None = None,
 ) -> Subquery | None:
     if not warehouse.available:
         return None
@@ -254,6 +264,12 @@ def contract_rows(
         )
         if source is None:
             continue
+
+        if matching_numbers is not None and len(projections) == 1:
+            # 区域订单只核对可见订单关联的合同。先缩小号码范围，再解析签约日。
+            # 多个绑定必须先按原始行及优先级消歧，不能提前排除其他绑定。
+            key = source.c[RawWorkspace.quality_field(binding.fields["contract_no"])]
+            source = select(source).where(trim(key, pg, matching=True).in_(matching_numbers)).offset(0).subquery()
 
         mapped = {name: source.c[RawWorkspace.quality_field(column)]
                   for name, column in binding.fields.items()}
@@ -331,6 +347,8 @@ def contract_rows(
         ).subquery()
         rows = select(combined).where(combined.c.preferred == 1).subquery()
     query = select(rows)
+    if matching_numbers is not None and len(projections) > 1:
+        query = query.where(rows.c.number.in_(matching_numbers))
     if signed_from is not None or signed_to is not None:
         if pg:
             # 批次内大量合同共享业务日。每个原始日期只校验一次，再以等值联接筛选。

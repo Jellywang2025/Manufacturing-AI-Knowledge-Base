@@ -54,6 +54,12 @@ def test_ac02_scoped_form_does_not_escape_its_object(client_admin: tuple[TestCli
         "Reconcilable", "Supplementable", "RulableMetric", "EvidenceLinkable", "CommitmentTrackable",
     }
     assert any(row["code"] == "shipments" and "RulableMetric" in row["capabilities"] for row in graph.json()["objects"])
+    cost = next(row for row in graph.json()["objects"] if row["code"] == "order_margin_cost")
+    assert cost["built_in"] and {"Supplementable", "RulableMetric", "EvidenceLinkable"} <= set(cost["capabilities"])
+    assert "cost" in cost["form_fields"] and cost["relations"][0]["target"] == "sales_orders"
+    assert_status(client.post(OBJECTS, headers=admin, json={
+        "code": "order_margin_cost", "name": "重复毛利成本", "fields": [],
+    }), 409)
     quality = create_department(client, admin, "质检组")["id"]
     other = create_department(client, admin, "包装组")["id"]
     role = create_role(client, admin, role_payload("DEPT_ONLY", permissions=[
@@ -62,6 +68,7 @@ def test_ac02_scoped_form_does_not_escape_its_object(client_admin: tuple[TestCli
     create_employee(client, admin, employee_payload("inspector", quality, role))
     create_employee(client, admin, employee_payload("packer", other, role))
     inspector = headers(login(client, "inspector", EMPLOYEE_PASSWORD)["access_token"], workspace)
+    assert "order_margin_cost" not in client.get(f"{OBJECTS}/graph", headers=inspector).text
     packer = headers(login(client, "packer", EMPLOYEE_PASSWORD)["access_token"], workspace)
     definition = {
         "name": "计量器具校准", "department_id": quality,
