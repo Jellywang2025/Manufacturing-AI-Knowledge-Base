@@ -291,7 +291,11 @@ class ScopeCase:
 @pytest.fixture
 def scope_case(
     gateway: Gateway, open_client: OpenClient, isolated_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[ScopeCase]:
+    # 同一工作空间的任务共用一个执行槽位。通知轮换无需识别沙箱附件，
+    # 关闭内置识别和索引，让用例在指定时点通过真实队列领取外部动作。
+    monkeypatch.setenv("SQLITE_INLINE_WORKER", "false")
     with open_client() as client:
         app = cast(FastAPI, client.app)
         app.state.external_transport = LoopbackTransport()
