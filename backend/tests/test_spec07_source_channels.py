@@ -27,6 +27,8 @@ from tests.test_spec07_exploration_protected import Site, get, sandbox
 from tests.test_spec07_mcp_protected import EXPLORE, issue, publish
 from tests.test_system_contract import OpenClient, admin_token, assert_status
 
+pytestmark = [pytest.mark.slow, pytest.mark.sqlite_slow]
+
 
 @pytest.mark.parametrize(("number", "matter", "allowed"), [
     pytest.param("QA-11", "不良品复检", True, marks=DEFERRED),

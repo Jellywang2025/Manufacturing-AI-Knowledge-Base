@@ -25,6 +25,16 @@ from tests.ontology_dependency_guard import inspect_dependencies
         ("otc_domain_pack.workflow", "from app.modules.system import models", "反向依赖"),
         ("app.modules.otc.claims", "from otc_domain_pack.commitments import allocation_total", None),
         ("app.modules.otc.claims", "from otc_domain_pack.commitments import OrderLineReference", "公开符号"),
+        ("app.modules.margin.sources", "from app.modules.ontology.facade import current_mapping_id", None),
+        ("app.modules.external_actions.ledger_source", "from app.modules.ontology.catalog import mapping_view", "公开符号"),
+        ("app.modules.exploration.orders", "from app.modules.ontology.mapping_models import MappingVersion", "公开符号"),
+        ("app.modules.transfer_pack.local_review", "from app.modules.ontology.metric_models import MetricCard", "公开符号"),
+        ("app.modules.transfer_pack.configuration", "from app.modules.ontology.object_models import BusinessObject", "公开符号"),
+        ("app.modules.transfer_pack.configuration", "from app.modules.ontology.transfer import stage_templates", None),
+        ("app.modules.transfer_pack.local_review", "from app.modules.ontology.transfer import stage_templates", "公开符号"),
+        ("app.modules.margin.query", "from app.modules.ontology.facade import batch_mapping", "公开符号"),
+        ("app.spec07_events", "from app.modules.ontology.facade import batch_mapping", None),
+        ("app.spec07_events", "from app.modules.ontology.mapping_sources import open_warehouse", "公开符号"),
     ],
 )
 def test_symbol_boundary(module, text, violation):

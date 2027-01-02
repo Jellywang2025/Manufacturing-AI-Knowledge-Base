@@ -21,9 +21,8 @@ from app.modules.exploration.source_rows import current_orders, landed_batches
 from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_projection_service import lock_contract_confirmation
-from app.modules.ontology.facade import ontology_queries, read_landed_catalog
+from app.modules.ontology.facade import current_mapping_id, ontology_queries, read_landed_catalog
 from app.modules.ontology.locks import lock_sqlite
-from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.system.audit import audit
 from app.modules.system.models import DataScope, Workspace, utc_now
 from app.spec07_ports import DraftInput, JsonObject, Recheck, StopFacts, StopPort
@@ -140,7 +139,7 @@ class AssistantStopSource:
         if context.is_fde_admin or not context.allows(OVERVIEW):
             return false()
         workspace = context.selected_workspace()
-        mapping = select(func.max(MappingVersion.id)).where(MappingVersion.workspace_id == workspace).scalar_subquery()
+        mapping = current_mapping_id(workspace)
         if db is not None:
             current = ontology_queries(db, context).active_mapping()
             if current is None:

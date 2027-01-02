@@ -26,6 +26,8 @@ from tests.test_spec07_exploration_golden import seed_documents
 from tests.test_spec07_exploration_protected import Site, get, sandbox
 from tests.test_system_contract import API, OpenClient, admin_token, assert_status
 
+pytestmark = [pytest.mark.slow, pytest.mark.sqlite_slow]
+
 SUPERSEDED = ("PACT-127", "凭证号 RV-3 对应验收签字。")
 VOIDED = ("PACT-127", "凭证号 RV-3 对应验收签字的前述记载作废。")
 CORRECTED = ("PACT-127", "更正：凭证号 RV-3 对应到货交接复核。")

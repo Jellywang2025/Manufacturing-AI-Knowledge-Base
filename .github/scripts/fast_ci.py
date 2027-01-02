@@ -1,4 +1,4 @@
-"""Plan, run and verify the four backend fast shards in CI."""
+"""Plan, run and verify the backend fast shards in CI."""
 
 import argparse
 import hashlib
@@ -13,9 +13,14 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-BALANCED_SHARDS = 3
-ISOLATED_MODULE = "tests/test_qa_offline_evidence.py"
-SHARDS = BALANCED_SHARDS + 1
+BALANCED_SHARDS = 6
+# 两个独立片依次排在均衡片之后。MCP 保留原来快检的 SQLite 配置和请求时限，
+# 每次只跑一条旅程，测试内部的 Web 与 MCP 并发提交仍照常执行。
+ISOLATED_WORKERS = {
+    "tests/test_spec07_mcp_protected.py": 1,
+    "tests/test_qa_offline_evidence.py": 2,
+}
+SHARDS = BALANCED_SHARDS + len(ISOLATED_WORKERS)
 LIMIT_SECONDS = 180
 LIMIT_NS = LIMIT_SECONDS * 10**9
 # 真实 CI 时间戳为 Unix 纳秒，拒绝把 Unix 秒或毫秒当纳秒的回执。
@@ -54,6 +59,32 @@ MODULE_COST = {
     "test_knowledge_department_audit.py": 24,
     "test_system_04a_lifecycle.py": 24,
     "test_document_review_resilience.py": 17,
+    # 0.0.7 按沙箱构建、跨端查证与写入的相对成本分摊。单个旅程可含数十次请求，
+    # 而参数化的纯文本、环境和路由判定无需建库，不能按节点数等权。
+    "test_spec07_exploration_assets.py": 100,
+    "test_spec07_margin_behavior.py": 65,
+    "test_spec07_transfer_behavior.py": 55,
+    "test_spec07_margin_protected.py": 45,
+    "test_spec07_exploration_protected.py": 40,
+    "test_spec07_deferred.py": 35,
+    "test_spec07_margin_repair4.py": 35,
+    "test_spec07_margin_repair3.py": 30,
+    "test_spec07_clause_scope.py": 30,
+    "test_spec07_monitor_history.py": 25,
+    "test_spec07_document_purpose.py": 25,
+    "test_spec07_legacy_titles.py": 20,
+    "test_spec07_clause_intent.py": 20,
+    "test_spec07_margin_repair2.py": 20,
+    "test_spec07_transfer_protected.py": 20,
+    "test_spec07_preview_states.py": 20,
+    "test_spec07_source_wrap.py": 15,
+    "test_spec07_binding_release.py": 15,
+    "test_spec07_legacy_download.py": 15,
+    "test_spec07_ledger_environment.py": 2,
+    "test_spec07_clause_evidence.py": 1,
+    "test_spec07_excerpt_lines.py": 1,
+    "test_spec07_excerpt_boundaries.py": 1,
+    "test_spec07_exploration_repair.py": 1,
     # 523 条快检断言的 JUnit 耗时合计 0.873 秒，实际 OCR 和 Golden 回放属于慢检。
     "test_ocr_golden_04b.py": 1,
 }
@@ -93,11 +124,12 @@ def plan(nodes: list[str]) -> list[dict]:
             raise GateError(f"Unsupported pytest module in fast collection: {module}")
         by_module[module].append(node)
 
-    if ISOLATED_MODULE not in by_module:
-        raise GateError(f"Missing isolated fast module: {ISOLATED_MODULE}")
+    for module in ISOLATED_WORKERS:
+        if module not in by_module:
+            raise GateError(f"Missing isolated fast module: {module}")
     weights = {
         module: MODULE_COST.get(Path(module).name, len(ids))
-        for module, ids in by_module.items() if module != ISOLATED_MODULE
+        for module, ids in by_module.items() if module not in ISOLATED_WORKERS
     }
     groups: list[list[str]] = [[] for _ in range(BALANCED_SHARDS)]
     totals = [0] * BALANCED_SHARDS
@@ -105,7 +137,7 @@ def plan(nodes: list[str]) -> list[dict]:
         index = totals.index(min(totals))
         groups[index].append(module)
         totals[index] += weights[module]
-    groups.append([ISOLATED_MODULE])
+    groups.extend([module] for module in ISOLATED_WORKERS)
 
     return [
         {"modules": sorted(group), **fingerprint([node for m in group for node in by_module[m]])}
@@ -136,8 +168,9 @@ def check_plan(planned: list[dict]) -> None:
             if module in assigned:
                 raise GateError(f"Module planned more than once: {module}")
             assigned.add(module)
-    if planned[-1]["modules"] != [ISOLATED_MODULE]:
-        raise GateError(f"Expected only the isolated module in the final fast shard: {ISOLATED_MODULE}")
+    for index, module in enumerate(ISOLATED_WORKERS, start=BALANCED_SHARDS):
+        if planned[index]["modules"] != [module]:
+            raise GateError(f"Expected only the isolated module in fast shard {index}: {module}")
 
 
 def check_coverage(shard: dict, actual: dict, index: int) -> None:
@@ -184,6 +217,9 @@ def pytest_runtest_logfinish(nodeid):
 
 
 def pytest_runtest_logreport(report):
+    # 即使硬超时截断最终摘要，仍可从控制进程日志定位已经失败的节点。
+    if report.failed and "PYTEST_XDIST_WORKER" not in os.environ:
+        print(f"\nFAILED [{report.when}] {report.nodeid}", flush=True)
     if report.skipped:
         _skipped.add(report.nodeid)
 
@@ -260,7 +296,8 @@ def main() -> None:
     if args.command == "run":
         check_plan(planned)
         shard = planned[args.shard]
-        worker_cap = ["--maxprocesses=2"] if args.shard == BALANCED_SHARDS else []
+        workers = ISOLATED_WORKERS.get(shard["modules"][0])
+        worker_cap = [f"--maxprocesses={workers}"] if workers else []
         nodes, start_ns, end_ns = run_pytest(["-n", "auto", *worker_cap, *shard["modules"]], timed=True)
         actual = fingerprint(nodes)
         check_coverage(shard, actual, args.shard)

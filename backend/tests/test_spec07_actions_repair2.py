@@ -690,6 +690,7 @@ def queue_outstanding(case: Case) -> tuple[Queue, int]:
     return queue, task_id
 
 
+@pytest.mark.slow
 @pytest.mark.system_postgres
 @pytest.mark.parametrize("case", ["postgres"], indirect=True)
 @pytest.mark.parametrize("phase", ["prepare", "receipt"])

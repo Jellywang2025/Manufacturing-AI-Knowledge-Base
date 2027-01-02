@@ -13,8 +13,8 @@ from app.modules.ingestion.models import IngestionBatch
 from app.modules.knowledge.contract_list_queries import trim
 from app.modules.margin.models import Cost
 from app.modules.margin.query import get_policy
-from app.modules.ontology.catalog import active_mapping_record
-from app.modules.ontology.mapping_sources import CatalogView, open_warehouse
+from app.modules.ontology.facade import batch_mapping, ontology_queries
+from app.modules.ontology.mapping_sources import CatalogView
 from app.modules.system.audit import audit
 from otc_domain_pack.mapping_schemas import Binding, Draft
 
@@ -94,7 +94,7 @@ def changed_keys(catalog: CatalogView, bindings: list[Binding], batch: int, chan
 
 def batch_completed(db: Session, batch: IngestionBatch) -> None:
     workspace = batch.workspace_id
-    if not batch.row_count or not (record := active_mapping_record(db, workspace)):
+    if not batch.row_count or not (record := batch_mapping(db, workspace)):
         return
     draft = Draft.model_validate(record.public_draft)
     bindings = [binding for binding in draft.bindings if (
@@ -110,7 +110,7 @@ def batch_completed(db: Session, batch: IngestionBatch) -> None:
     if not changed or not db.scalar(select(Cost.order_no).where(Cost.workspace_id == workspace).limit(1)):
         return
     db.flush()
-    with open_warehouse(db, workspace, source_tables={item.source.table_name for item in bindings}) as catalog:
+    with ontology_queries(db, record).open_catalog(source_tables={item.source.table_name for item in bindings}) as catalog:
         keys = changed_keys(catalog, bindings, batch.id, changed)
         if keys is None or db.scalar(select(keys.c.sales_order_no).where(keys.c.sales_order_no != "").limit(1)) is None:
             audit(db, None, workspace, "margin.recheck_denied", batch.id, after={"reason": "missing_order_key"})

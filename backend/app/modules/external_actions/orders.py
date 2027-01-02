@@ -42,7 +42,7 @@ from app.modules.ingestion.models import IngestionBatch
 from app.modules.ingestion.quality_values import text_value
 from app.modules.knowledge.contract_list_queries import trim
 from app.modules.knowledge.contract_projection_service import lock_mapping
-from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.facade import current_mapping_id
 from app.modules.otc.facts import decimal_value
 from app.modules.system.models import AuditLog, as_utc
 
@@ -354,10 +354,7 @@ def order_scope(
                 rows.c.position == Run.source_position,
                 same_number,
                 source_identity(rows.c.department, rows.c.owner, catalog.postgres),
-                select(func.max(MappingVersion.id))
-                .where(MappingVersion.workspace_id == context.selected_workspace())
-                .correlate(None)
-                .scalar_subquery() == mapping.id,
+                current_mapping_id(context.selected_workspace()) == mapping.id,
                 *filters,
             )
             .correlate(Run)

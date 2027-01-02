@@ -13,10 +13,12 @@ from sqlalchemy.orm import Session
 from app.core.policy import PermissionContext
 from app.modules.analytics.overview_service import business_date
 from app.modules.fde_checklist.models import ChecklistItem
-from app.modules.ontology.mapping_models import MappingVersion
-from app.modules.ontology.metric_models import MetricCard, MetricDefinition, MetricVersion
-from app.modules.ontology.object_models import BusinessObject, ObjectVersion
-from app.modules.ontology.object_service import ScopedDefinition
+from app.modules.ontology.transfer import (
+    MetricChoice,
+    ObjectTarget,
+    approved_metrics,
+    transfer_objects,
+)
 from app.modules.rule_assets.access import (
     deferred_guide,
     exploration_guide_titles,
@@ -50,20 +52,13 @@ from app.modules.transfer_pack.service import (
 from app.spec07_ports import JsonObject
 from app.web_authority import WebAuthority
 from ontology_core.metric_evaluation import MetricFormula
-
-
-@dataclass(frozen=True)
-class ObjectTarget:
-    id: int
-    code: str
-    version: int
-    definition: ScopedDefinition
+from ontology_core.objects import ObjectDefinition
 
 
 @dataclass(frozen=True)
 class MetricTarget:
     spec: MetricTemplate
-    effective: MetricVersion
+    effective: MetricChoice
 
 
 @dataclass(frozen=True)
@@ -87,14 +82,7 @@ def witness(*parts: object) -> str:
 
 
 def object_directory(db: Session, workspace: int) -> ObjectDirectory:
-    statement = select(BusinessObject, ObjectVersion.definition).join(ObjectVersion).where(
-        BusinessObject.workspace_id == workspace, BusinessObject.active,
-        BusinessObject.version == ObjectVersion.version,
-    )
-    by_id = {
-        row.id: ObjectTarget(row.id, row.code, row.version, ScopedDefinition.model_validate(definition))
-        for row, definition in db.execute(statement)
-    }
+    by_id = {row.id: row for row in transfer_objects(db, workspace, active_only=True)}
     imported = db.scalars(select(PortableAlias.code).where(
         PortableAlias.workspace_id == workspace, PortableAlias.kind == "object",
         PortableAlias.local_key == PortableAlias.code,
@@ -142,29 +130,14 @@ def approved_targets(
                                (row.stage_code, row.tool_path))
                 for row in db.scalars(query) if row.guide.strip()}
 
-    latest_mapping = select(MappingVersion.id).where(
-        MappingVersion.workspace_id == workspace,
-    ).order_by(MappingVersion.id.desc()).limit(1).scalar_subquery()
-    effective = select(MetricVersion.id).where(
-        MetricVersion.card_id == MetricCard.id, MetricVersion.effective_on <= business_date(),
-    ).order_by(MetricVersion.effective_on.desc(), MetricVersion.version.desc()).limit(1).correlate(MetricCard).scalar_subquery()
-    query = select(MetricCard, MetricDefinition.definition, MetricVersion).join(MetricDefinition).join(
-        MetricVersion, MetricVersion.id == effective,
-    ).where(MetricCard.workspace_id == workspace, MetricDefinition.workspace_id == workspace, MetricCard.active,
-            or_(MetricCard.mapping_version_id.is_(None), MetricCard.mapping_version_id == latest_mapping))
-    if identifiers is not None:
-        query = query.where(MetricCard.id.in_(identifiers))
-    if search:
-        query = query.where(MetricCard.name.icontains(search, autoescape=True))
-    return {row.id: Target(
-        row.id, row.name, witness(definition, row.mapping_version_id, row.batch_id, row.positions,
-                                  version.id, version.candidate, version.effective_on),
+    metrics = approved_metrics(db, workspace, business_date(), identifiers, search)
+    return {card: Target(
+        card, name, witness(definition, mapping, batch, positions, version.id, version.candidate, version.effective_on),
         MetricTarget(MetricTemplate.model_validate(definition), version),
-    ) for row, definition, version in db.execute(query)
-        if any(item["candidate"] == version.candidate for item in row.positions)}
+    ) for card, name, mapping, batch, positions, definition, version in metrics}
 
 
-def shape(definition: ScopedDefinition | OntologyTemplate):
+def shape(definition: ObjectDefinition):
     forms = set(definition.form_fields)
     return (set(definition.capabilities), sorted(
         (field.kind, field.required, field.code in forms) for field in definition.fields

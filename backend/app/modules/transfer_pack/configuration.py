@@ -16,9 +16,14 @@ from app.exploration_asset import ExplorationAsset, ExplorationSource
 from app.modules.fde_checklist.models import ChecklistItem, ItemStatus
 from app.modules.knowledge.models import Document
 from app.modules.margin.models import Policy, PolicyDraft
-from app.modules.ontology.metric_models import MetricDefinition
-from app.modules.ontology.object_models import BusinessObject, ObjectVersion
-from app.modules.ontology.object_service import ScopedDefinition
+from app.modules.ontology.transfer import (
+    metric_keys,
+    object_codes,
+    object_revisions,
+    stage_templates,
+    transfer_metrics,
+    transfer_objects,
+)
 from app.modules.rule_assets.access import deferred_guide
 from app.modules.rule_assets.lifecycle import stage_asset
 from app.modules.rule_assets.models import Asset, AssetVersion
@@ -297,13 +302,9 @@ def role_templates(db: Session, workspace: int) -> list[RoleTemplate]:
 
 
 def ontology_templates(db: Session, workspace: int) -> list[OntologyTemplate]:
-    rows = db.execute(select(BusinessObject, ObjectVersion).join(ObjectVersion).where(
-        BusinessObject.workspace_id == workspace, BusinessObject.version == ObjectVersion.version,
-    ).order_by(BusinessObject.code))
     projected = BUILTIN_OBJECTS.copy()
-    for obj, raw in rows:
-        definition = ScopedDefinition.model_validate(raw.definition)
-        projected.append(OntologyTemplate(code=obj.code, **definition.model_dump(
+    for obj in transfer_objects(db, workspace, active_only=False):
+        projected.append(OntologyTemplate(code=obj.code, **obj.definition.model_dump(
             exclude={"owner_user_id", "department_id"},
         )))
     return projected
@@ -363,9 +364,7 @@ def configuration(
         ))
     if sections & {"ontology", "metrics"}:
         definitions = ontology_templates(db, workspace)
-        records = db.scalars(select(MetricDefinition).where(
-            MetricDefinition.workspace_id == workspace,
-        ).order_by(MetricDefinition.code, MetricDefinition.version)) if "metrics" in sections else ()
+        records = transfer_metrics(db, workspace) if "metrics" in sections else ()
         metrics = {(row.code, row.version): row for row in BUILTIN_METRICS}
         for row in records:
             metrics[(row.code, row.version)] = MetricTemplate.model_validate(row.definition)
@@ -402,8 +401,7 @@ def native_revision(db: Session, workspace: int, sections: AbstractSet[str]) -> 
         queries.append(select(Role.id, Role.name, Role.is_active, Role.deleted_at)
                        .where(Role.workspace_id == workspace).order_by(Role.id))
     if "ontology" in sections:
-        queries.append(select(BusinessObject.id, BusinessObject.version)
-                       .where(BusinessObject.workspace_id == workspace).order_by(BusinessObject.id))
+        queries.append(object_revisions(workspace))
     if sections & {"rules", "guides"}:
         queries.append(select(Asset.id, Asset.version, Asset.updated_at)
                        .where(Asset.workspace_id == workspace).order_by(Asset.id))
@@ -474,13 +472,9 @@ def changes_for(
     )):
         reserved.add((kinds[kind], code))
     if "ontology" in sections:
-        reserved.update(("ontology", code) for code in db.scalars(select(BusinessObject.code).where(
-            BusinessObject.workspace_id == workspace,
-        )))
+        reserved.update(("ontology", code) for code in object_codes(db, workspace))
     if "metrics" in sections:
-        reserved.update(("metrics", f"{code}@{version}") for code, version in db.execute(
-            select(MetricDefinition.code, MetricDefinition.version).where(MetricDefinition.workspace_id == workspace)
-        ))
+        reserved.update(("metrics", f"{code}@{version}") for code, version in metric_keys(db, workspace))
     changes, conflicts, diff = [], [], []
     for (section, code), proposed in sorted(incoming.items()):
         old = existing.get((section, code))
@@ -533,25 +527,11 @@ def add_configuration(
         if grants:
             db.execute(insert(RolePermission), grants)
 
-    ontology = [item for item in selected if isinstance(item, OntologyTemplate)]
-    if ontology:
-        object_ids = dict(db.execute(insert(BusinessObject).returning(BusinessObject.code, BusinessObject.id), [
-            {"workspace_id": workspace, "code": item.code, "name": item.name,
-             "active": item.active, "version": 1}
-            for item in ontology
-        ]).tuples().all())
-        db.execute(insert(ObjectVersion), [
-            {"object_id": object_ids[item.code], "version": 1, "actor_id": actor,
-             "definition": item.model_dump(mode="json", exclude={"code", "needs_local_review"})}
-            for item in ontology
-        ])
-    metrics = [item for item in selected if isinstance(item, MetricSpec)]
-    if metrics:
-        db.execute(insert(MetricDefinition), [
-            {"workspace_id": workspace, "code": item.code, "version": item.version,
-             "actor_id": actor, "definition": item.model_dump(mode="json", exclude={"needs_local_review"})}
-            for item in metrics
-        ])
+    stage_templates(
+        db, workspace, actor,
+        [(item.code, item.active, item) for item in selected if isinstance(item, OntologyTemplate)],
+        [item for item in selected if isinstance(item, MetricSpec)],
+    )
     milestones = [item for item in selected if isinstance(item, Milestone)]
     if milestones:
         ids = db.scalars(insert(ChecklistItem).returning(ChecklistItem.id, sort_by_parameter_order=True), [

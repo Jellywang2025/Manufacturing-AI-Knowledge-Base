@@ -213,10 +213,14 @@ def test_settlement_history_uses_shanghai_business_day(
         result = []
         for sheet in original(today, **ownership):
             if sheet.table == "contracts":
-                first, second = sheet.rows
+                contract = sheet.columns.index("contract_no")
+                signed = sheet.columns.index("signed_date")
+                rows = list(sheet.rows)
+                (index,) = (i for i, row in enumerate(rows) if row[contract] == "HX-HT001")
                 tomorrow = today + timedelta(days=1)
-                amended = first[:3] + (f"{tomorrow}T00:30:00+14:00",) + first[4:]
-                sheet = replace(sheet, rows=(amended, second))
+                row = rows[index]
+                rows[index] = row[:signed] + (f"{tomorrow}T00:30:00+14:00",) + row[signed + 1:]
+                sheet = replace(sheet, rows=tuple(rows))
             result.append(sheet)
         return tuple(result)
 

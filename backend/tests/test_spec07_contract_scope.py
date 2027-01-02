@@ -15,6 +15,8 @@ from tests.test_spec07_exploration_golden import seed_documents
 from tests.test_spec07_exploration_protected import QUERY, Site, get, sandbox
 from tests.test_system_contract import API, OpenClient, admin_token, assert_status
 
+pytestmark = [pytest.mark.slow, pytest.mark.sqlite_slow]
+
 ASSETS = f"{API}/exploration/assets"
 CONFIRM = f"{API}/exploration/confirmations"
 DOCUMENTS = f"{API}/knowledge/documents"

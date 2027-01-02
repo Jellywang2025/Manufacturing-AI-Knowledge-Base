@@ -16,9 +16,7 @@ from app.infra.raw_warehouse import ROW_NUMBER, RawWorkspace
 from app.modules.analytics.warehouse import active_bindings
 from app.modules.external_actions.models import Run
 from app.modules.ingestion.models import IngestionBatch
-from app.modules.ontology.catalog import mapping_view
 from app.modules.ontology.facade import ontology_queries, read_landed_catalog
-from app.modules.ontology.mapping_models import MappingVersion
 from app.modules.ontology.mapping_sources import CatalogView
 from ontology_core.ports import MappingView
 from otc_domain_pack.mapping_schemas import Binding, Draft
@@ -42,16 +40,8 @@ def order_mapping(
 ) -> tuple[MappingView, Draft] | None:
     """当前与回放共用来源异常出口，损坏的持久化映射不能当成请求错误。"""
     try:
-        if as_of is None:
-            mapping = ontology_queries(db, context).active_mapping()
-        else:
-            historical = db.scalar(
-                sa.select(MappingVersion).where(
-                    MappingVersion.workspace_id == context.selected_workspace(),
-                    MappingVersion.created_at <= as_of,
-                ).order_by(MappingVersion.created_at.desc(), MappingVersion.id.desc()).limit(1)
-            )
-            mapping = mapping_view(historical) if historical else None
+        queries = ontology_queries(db, context)
+        mapping = queries.active_mapping() if as_of is None else queries.mapping_at(as_of)
         if mapping is None:
             return None
         return mapping, Draft.model_validate(mapping.public_draft)

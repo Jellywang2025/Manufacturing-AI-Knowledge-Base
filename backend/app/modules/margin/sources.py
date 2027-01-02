@@ -39,7 +39,7 @@ from app.infra.raw_warehouse import FINGERPRINT, ROW_NUMBER, RawWorkspace, _enco
 from app.modules.analytics.warehouse import AnalyticsWarehouse
 from app.modules.knowledge.contract_list_queries import mapped_source, signed_day, trim
 from app.modules.margin.models import RevenueSource, Snapshot, SnapshotAccess
-from app.modules.ontology.mapping_models import MappingVersion
+from app.modules.ontology.facade import current_mapping_id
 from app.modules.system.models import DataScope, Department, Role, RoleDepartment, User, UserRole
 from app.spec07_ports import JsonObject, Revenue
 from otc_domain_pack.mapping_allocations import classifications
@@ -161,10 +161,7 @@ def access_columns(fields: dict[str, Any], *, inherited: bool = False):
 
 
 def current_mapping(source: MarginWarehouse):
-    latest = select(MappingVersion.id).where(
-        MappingVersion.workspace_id == source.mapping.workspace_id,
-    ).order_by(MappingVersion.id.desc()).limit(1).scalar_subquery()
-    return latest == source.mapping.id
+    return current_mapping_id(source.mapping.workspace_id) == source.mapping.id
 
 
 def current_approvals(source: MarginWarehouse):
